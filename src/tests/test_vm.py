@@ -299,13 +299,16 @@ class PVEVmMigrateTestcase(PVEControlTestcase):
     """vm migrate runs the migration precheck, then starts the migration unless in dry run"""
 
     MIGRATE_URL = "https://host:8006/api2/json/nodes/pve-devel-1/qemu/100/migrate"
+    STATUS_URL = "https://host:8006/api2/json/nodes/pve-devel-1/qemu/100/status/current"
     UPID = "UPID:pve-devel-1:00001234:00005678:6AE38CD2:qmigrate:100:root@pam:"
 
     def _post_setup(self):
         super()._post_setup()
         self.cluster.refresh = MagicMock()
 
-    def _run(self, args, local_disks=None):
+    def _run(self, args, local_disks=None, lock=None):
+        status = {"status": "running", "vmid": 100} | ({"lock": lock} if lock else {})
+        responses.get(self.STATUS_URL, body=json.dumps({"data": status}))
         responses.get(self.MIGRATE_URL, body=json.dumps({"data": {"local_disks": local_disks or []}}))
         responses.post(self.MIGRATE_URL, body=json.dumps({"data": self.UPID}))
         with patch("pvecontrol.actions.vm.PVECluster.create_from_config", return_value=self.cluster), patch(
@@ -314,9 +317,13 @@ class PVEVmMigrateTestcase(PVEControlTestcase):
             result = CliRunner().invoke(pvecontrol, ["-c", "name", "vm", "migrate", *args])
         return result, mock_print_task
 
-    @staticmethod
-    def _calls(method):
-        return [call.request for call in responses.calls if call.request.method == method]
+    def _calls(self, method):
+        """The calls to the migrate endpoint"""
+        return [
+            call.request
+            for call in responses.calls
+            if call.request.method == method and call.request.url.startswith(self.MIGRATE_URL)
+        ]
 
     @responses.activate
     def test_migrate(self):
@@ -351,6 +358,28 @@ class PVEVmMigrateTestcase(PVEControlTestcase):
         assert not self._calls("POST")
         mock_print_task.assert_not_called()
 
+    @responses.activate
+    def test_migrate_locked(self):
+        # The lock is read from the node right before the migration, cluster/resources may be older
+        with self.assertLogs("root", level="ERROR") as log:
+            result, mock_print_task = self._run(["100", "--target", "pve-devel-2"], lock="backup")
+
+        assert result.exit_code == 1
+        assert any("VM 100 (vm-100) is locked (backup), it can't be migrated" in msg for msg in log.output)
+        assert not self._calls("GET")
+        assert not self._calls("POST")
+        mock_print_task.assert_not_called()
+
+    @responses.activate
+    def test_migrate_locked_dry_run(self):
+        # A dry run tells the real migration would be refused
+        with self.assertLogs("root", level="ERROR") as log:
+            result, _ = self._run(["100", "--target", "pve-devel-2", "--dry-run"], lock="backup")
+
+        assert result.exit_code == 1
+        assert any("VM 100 (vm-100) is locked (backup)" in msg for msg in log.output)
+        assert not self._calls("POST")
+
 
 class PVEVmHaStateTestcase(PVEControlTestcase):
     """VM 100 is managed by HA and migrating, VM 102 is frozen, the others are not managed by HA"""
@@ -376,3 +405,34 @@ class PVEVmHaStateTestcase(PVEControlTestcase):
             result = CliRunner().invoke(pvecontrol, [*args, "--filter", "ha_state", "^-$"])
         assert result.exit_code == 0, result.output
         assert [(row["vmid"], row["ha_state"]) for row in json.loads(result.output)] == [(101, "-")]
+
+
+class PVEVmListFilterTestcase(PVEControlTestcase):
+
+    def _list(self, *args):
+        with patch("pvecontrol.cli.PVECluster.create_from_config", return_value=self.cluster):
+            result = CliRunner().invoke(pvecontrol, ["-c", "name", "-o", "json", "vm", "list", *args])
+        vmids = [vm["vmid"] for vm in json.loads(result.output)] if result.exit_code == 0 else None
+        return result, vmids
+
+    def test_filter(self):
+        _, vmids = self._list("--filter", "node", "pve-devel-2")
+        assert sorted(vmids) == [102, 103, 104]
+
+    def test_filters_all(self):
+        _, vmids = self._list("--filter", "node", "pve-devel-2", "--filter", "vmid", "^10[34]$")
+        assert sorted(vmids) == [103, 104]
+
+    def test_filter_on_displayed_value(self):
+        _, vmids = self._list("--filter", "maxmem", "^1.0 GiB$", "--filter", "status", "^running$")
+        assert sorted(vmids) == [100, 101, 102, 103, 104]
+
+    def test_unknown_column(self):
+        result, _ = self._list("--filter", "unknown", "x")
+        assert result.exit_code == 2
+        assert "'unknown' is not one of" in result.output
+
+    def test_invalid_regexp(self):
+        result, _ = self._list("--filter", "name", "(")
+        assert result.exit_code == 2
+        assert "invalid regular expression: '('" in result.output

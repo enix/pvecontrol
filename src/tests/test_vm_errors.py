@@ -84,6 +84,7 @@ class PVEVmErrorsTestcase(PVEControlTestcase):
     def test_failed_migration_exits_in_error_when_waited_for(self):
         api = self._mock_api(100)
         api.migrate.get.return_value = {"local_disks": []}
+        api.status.current.get.return_value = {"status": "running"}
         result, errors, _ = self._run(
             ["vm", "migrate", "100", "--target", "pve-devel-2", "--wait"], task=fake_task("migration aborted")
         )
@@ -120,6 +121,7 @@ class PVEVmErrorsTestcase(PVEControlTestcase):
             (["vm", "start", "105", "--force"], "status.start.post", "Error starting VM 105"),
             (["vm", "shutdown", "100", "--force"], "status.shutdown.post", "Error shutting down VM 100"),
             (["vm", "stop", "100", "--force"], "status.stop.post", "Error stopping VM 100"),
+            (["vm", "migrate", "100", "--target", "pve-devel-2"], "status.current.get", "Error migrating VM 100"),
             (["vm", "migrate", "100", "--target", "pve-devel-2"], "migrate.get", "Error migrating VM 100"),
             (["vm", "migrate", "100", "--target", "pve-devel-2"], "migrate.post", "Error migrating VM 100"),
         ]
@@ -127,6 +129,7 @@ class PVEVmErrorsTestcase(PVEControlTestcase):
             with self.subTest(args=args, call=call):
                 api = self._mock_api(int(args[2]))
                 api.migrate.get.return_value = {"local_disks": []}
+                api.status.current.get.return_value = {"status": "running"}
                 endpoint = api
                 for attribute in call.split("."):
                     endpoint = getattr(endpoint, attribute)
