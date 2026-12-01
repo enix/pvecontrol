@@ -74,7 +74,10 @@ def evacuate(
         return
     check_maintenance(proxmox, srcnode, "enable")
     if dry_run:
-        print(f"Dry run, the HA maintenance mode of node {node} is not enabled, HA VM(s): {_ha_vmids(srcnode)}")
+        print(
+            f"Dry run, no HA maintenance request for node {node} (HA state {srcnode.ha_state}), "
+            f"HA VM(s): {_ha_vmids(srcnode)}"
+        )
         logging.warning("Dry run, the plan doesn't account for the HA VMs the HA manager would move to the targets")
         _evacuate_vms(proxmox, srcnode, target, dry_run, online, follow, wait, no_skip_stopped, filters, excludes, True)
         return
@@ -121,9 +124,16 @@ def _evacuate_vms(
 
 
 def _migrate_plan(proxmox, srcnode, plan, left, dry_run, online, follow, wait):
-    """Migrate the VMs of the plan, return the failed ones: one failure doesn't stop the others"""
+    """Migrate the VMs of the plan, return the failed ones: one failure doesn't stop the others, a source node that is
+    not online anymore does"""
     failed = []
-    for vm, dest in plan:
+    for index, (vm, dest) in enumerate(plan):
+        # The cluster status is read again after each migration. Every API call proxied to a node that is not online
+        # fails or hangs until the timeout
+        if not dry_run and not proxmox.is_node_online(srcnode.node):
+            logging.error("Node %s is not online anymore, stopping the evacuation", srcnode.node)
+            left["offline"] = [vm for vm, _ in plan[index:]]
+            break
         print(f"Migrate VM: {vm.vmid} / {vm.name} from {srcnode.node} to {dest.node}")
         if dry_run:
             print("Dry run, skipping migration")
@@ -310,6 +320,7 @@ _LEFT_REASONS = {
     "unplaced": "no target for VM(s)",
     "locked": "locked VM(s)",
     "need_online": "running VM(s) need --online",
+    "offline": "the node went offline before VM(s)",
 }
 
 

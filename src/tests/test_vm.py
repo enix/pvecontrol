@@ -370,6 +370,16 @@ class PVEVmMigrateTestcase(PVEControlTestcase):
         assert not self._calls("POST")
         mock_print_task.assert_not_called()
 
+    @responses.activate
+    def test_migrate_locked_dry_run(self):
+        # A dry run tells the real migration would be refused
+        with self.assertLogs("root", level="ERROR") as log:
+            result, _ = self._run(["100", "--target", "pve-devel-2", "--dry-run"], lock="backup")
+
+        assert result.exit_code == 1
+        assert any("VM 100 (vm-100) is locked (backup)" in msg for msg in log.output)
+        assert not self._calls("POST")
+
 
 class PVEVmHaStateTestcase(PVEControlTestcase):
     """VM 100 is managed by HA and migrating, VM 102 is frozen, the others are not managed by HA"""
