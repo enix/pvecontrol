@@ -3,6 +3,7 @@ import shlex
 import sys
 
 import click
+import proxmoxer.core
 
 from pvecontrol.actions.ha import (
     HA_WAIT_TIMEOUT,
@@ -98,12 +99,12 @@ def _evacuate_vms(
     proxmox, srcnode, target, dry_run, online, follow, wait, no_skip_stopped, filters, excludes, ha_maintenance=False
 ):
     targets = _find_targets(proxmox, srcnode, target)
-    vms, need_online = _select_vms(srcnode, filters, excludes, no_skip_stopped, online, ha_maintenance)
-    plan, unplaced = _place(proxmox, vms, targets)
+    vms, left = _select_vms(srcnode, filters, excludes, no_skip_stopped, online, ha_maintenance)
+    plan, left["unplaced"] = _place(proxmox, vms, targets)
 
     logging.debug(plan)
     if len(plan) == 0:
-        if _log_vms_left(srcnode, unplaced, need_online):
+        if _log_vms_left(srcnode, left):
             sys.exit(1)
         logging.info("No VM to migrate")
         return
@@ -112,24 +113,39 @@ def _evacuate_vms(
     if not confirm():
         sys.exit(1)
 
+    failed = _migrate_plan(proxmox, srcnode, plan, left, dry_run, online, follow, wait)
+    if failed:
+        logging.error("Migration failed for VM(s): %s", _vmids(failed))
+    if _log_vms_left(srcnode, left) or failed:
+        sys.exit(1)
+
+
+def _migrate_plan(proxmox, srcnode, plan, left, dry_run, online, follow, wait):
+    """Migrate the VMs of the plan, return the failed ones: one failure doesn't stop the others"""
     failed = []
     for vm, dest in plan:
         print(f"Migrate VM: {vm.vmid} / {vm.name} from {srcnode.node} to {dest.node}")
         if dry_run:
             print("Dry run, skipping migration")
             continue
-        upid = vm.migrate(dest.node, online)
+        try:
+            # A backup job may have locked the VM since the plan was made, PVE would refuse it with a bare HTTP 500
+            if vm.current_lock():
+                logging.warning("VM %s (%s) is now locked (%s), skipping", vm.vmid, vm.name, vm.lock)
+                left["locked"].append(vm)
+                continue
+            upid = vm.migrate(dest.node, online)
+        except proxmoxer.core.ResourceException as e:
+            logging.error("Error migrating VM %s (%s): %s", vm.vmid, vm.name, e)
+            failed.append(vm)
+            continue
         logging.debug("Migration UPID: %s", upid)
         proxmox.refresh()
         task = print_task(proxmox, upid, follow, wait)
         # Without --follow or --wait the task is usually still running and its result is unknown
         if task.failed():
             failed.append(vm)
-
-    if failed:
-        logging.error("Migration failed for VM(s): %s", _vmids(failed))
-    if _log_vms_left(srcnode, unplaced, need_online) or failed:
-        sys.exit(1)
+    return failed
 
 
 def _source_node(proxmox, nodename):
@@ -217,9 +233,9 @@ def _find_targets(proxmox, srcnode, patterns):
 
 
 def _select_vms(srcnode, filters, excludes, no_skip_stopped, online, ha_maintenance):
-    """The VMs to migrate, and the running ones that need --online"""
+    """The VMs to migrate, and the VMs left on the node by reason: locked ones, running ones that need --online"""
     vms = []
-    need_online = []
+    left = {"locked": [], "need_online": []}
     for vm in srcnode.vms:
         # The HA manager moves the HA resources of a node in maintenance, or leaves them there (stopped ones)
         if ha_maintenance and _ha_managed(vm):
@@ -232,13 +248,18 @@ def _select_vms(srcnode, filters, excludes, no_skip_stopped, online, ha_maintena
         if not _vm_selected(vm, filters, excludes):
             logging.info("VM %s (%s) is excluded by --filter / --exclude, skipping", vm.vmid, vm.name)
             continue
+        # PVE refuses to migrate a locked VM (backup, snapshot...)
+        if vm.lock:
+            logging.warning("VM %s (%s) is locked (%s), skipping", vm.vmid, vm.name, vm.lock)
+            left["locked"].append(vm)
+            continue
         # PVE refuses to migrate a running VM offline
         if vm.status == VmStatus.RUNNING and not online:
             logging.warning("VM %s (%s) is running, use --online to migrate it, skipping", vm.vmid, vm.name)
-            need_online.append(vm)
+            left["need_online"].append(vm)
             continue
         vms.append(vm)
-    return vms, need_online
+    return vms, left
 
 
 def _place(proxmox, vms, targets):
@@ -285,10 +306,16 @@ def _vmids(vms):
     return ", ".join(str(vm.vmid) for vm in vms)
 
 
-def _log_vms_left(node, unplaced, need_online):
-    """Log the VMs that evacuate leaves on the node, return True if there are any"""
-    if unplaced:
-        logging.error("Node %s not fully evacuated, no target for VM(s): %s", node.node, _vmids(unplaced))
-    if need_online:
-        logging.error("Node %s not fully evacuated, running VM(s) need --online: %s", node.node, _vmids(need_online))
-    return bool(unplaced or need_online)
+_LEFT_REASONS = {
+    "unplaced": "no target for VM(s)",
+    "locked": "locked VM(s)",
+    "need_online": "running VM(s) need --online",
+}
+
+
+def _log_vms_left(node, left):
+    """Log the VMs that evacuate leaves on the node, by reason, return True if there are any"""
+    for reason, vms in left.items():
+        if vms:
+            logging.error("Node %s not fully evacuated, %s: %s", node.node, _LEFT_REASONS[reason], _vmids(vms))
+    return any(left.values())

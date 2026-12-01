@@ -299,13 +299,16 @@ class PVEVmMigrateTestcase(PVEControlTestcase):
     """vm migrate runs the migration precheck, then starts the migration unless in dry run"""
 
     MIGRATE_URL = "https://host:8006/api2/json/nodes/pve-devel-1/qemu/100/migrate"
+    STATUS_URL = "https://host:8006/api2/json/nodes/pve-devel-1/qemu/100/status/current"
     UPID = "UPID:pve-devel-1:00001234:00005678:6AE38CD2:qmigrate:100:root@pam:"
 
     def _post_setup(self):
         super()._post_setup()
         self.cluster.refresh = MagicMock()
 
-    def _run(self, args, local_disks=None):
+    def _run(self, args, local_disks=None, lock=None):
+        status = {"status": "running", "vmid": 100} | ({"lock": lock} if lock else {})
+        responses.get(self.STATUS_URL, body=json.dumps({"data": status}))
         responses.get(self.MIGRATE_URL, body=json.dumps({"data": {"local_disks": local_disks or []}}))
         responses.post(self.MIGRATE_URL, body=json.dumps({"data": self.UPID}))
         with patch("pvecontrol.actions.vm.PVECluster.create_from_config", return_value=self.cluster), patch(
@@ -314,9 +317,13 @@ class PVEVmMigrateTestcase(PVEControlTestcase):
             result = CliRunner().invoke(pvecontrol, ["-c", "name", "vm", "migrate", *args])
         return result, mock_print_task
 
-    @staticmethod
-    def _calls(method):
-        return [call.request for call in responses.calls if call.request.method == method]
+    def _calls(self, method):
+        """The calls to the migrate endpoint"""
+        return [
+            call.request
+            for call in responses.calls
+            if call.request.method == method and call.request.url.startswith(self.MIGRATE_URL)
+        ]
 
     @responses.activate
     def test_migrate(self):
@@ -348,6 +355,18 @@ class PVEVmMigrateTestcase(PVEControlTestcase):
         assert "Dry run, skipping migration" in result.output
         # The precheck still runs in dry run, the migration does not
         assert len(self._calls("GET")) == 1
+        assert not self._calls("POST")
+        mock_print_task.assert_not_called()
+
+    @responses.activate
+    def test_migrate_locked(self):
+        # The lock is read from the node right before the migration, cluster/resources may be older
+        with self.assertLogs("root", level="ERROR") as log:
+            result, mock_print_task = self._run(["100", "--target", "pve-devel-2"], lock="backup")
+
+        assert result.exit_code == 1
+        assert any("VM 100 (vm-100) is locked (backup), it can't be migrated" in msg for msg in log.output)
+        assert not self._calls("GET")
         assert not self._calls("POST")
         mock_print_task.assert_not_called()
 

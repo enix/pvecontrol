@@ -121,6 +121,14 @@ class PVEVm(PVEVmData):
         upid = self._api.nodes(self.node).qemu(self.vmid).migrate.post(**options)
         return upid
 
+    def current_lock(self):
+        """Read the lock of the VM from its node now, "" when it is not locked.
+
+        cluster/resources is read once at the start of a command: a backup job may have locked the VM since.
+        """
+        self.lock = self._api.nodes(self.node).qemu(self.vmid).status.current.get().get("lock", "")
+        return self.lock
+
     def unlock(self):
         """Remove the lock set on the VM, equivalent to `qm unlock`"""
         # skiplock is mandatory to update the config of a locked VM, and the API restricts it to root@pam

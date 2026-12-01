@@ -61,6 +61,12 @@ def migrate(ctx, vmid, target, online, follow, wait, dry_run):
         sys.exit(1)
 
     try:
+        # PVE refuses to migrate a locked VM (backup, snapshot...) with a bare HTTP 500
+        if vm.current_lock():
+            logging.error(
+                "VM %s (%s) is locked (%s), it can't be migrated until the lock is released", vmid, vm.name, vm.lock
+            )
+            sys.exit(1)
         upid = vm.migrate(target_node.node, online, dry_run=dry_run)
     except proxmoxer.core.ResourceException as e:
         logging.error("Error migrating VM %s: %s", vmid, e)
