@@ -10,6 +10,7 @@ import responses
 from click.testing import CliRunner
 
 from pvecontrol.actions.node import evacuate
+from pvecontrol.models.node import NodeStatus
 from pvecontrol.models.task import PVETask
 from pvecontrol.models.vm import PVEVm
 from tests.fixtures.api import fake_ha_manager_status, fake_vm
@@ -58,15 +59,22 @@ class EvacuateBaseTestcase(PVEControlTestcase):
 
     # pylint: disable-next=too-many-arguments
     def _evacuate(
-        self, args, confirmation="yes", task_exitstatus="OK", task_running=False, locks=None, migrate_errors=None
+        self,
+        args,
+        confirmation="yes",
+        task_exitstatus="OK",
+        task_running=False,
+        locks=None,
+        migrate_errors=None,
+        refresh=None,
     ):
         """Run evacuate, locks are the locks read right before each migration, migrate_errors the API errors of the
-        migrations, both by vmid"""
+        migrations, both by vmid, refresh what the cluster refresh after each migration does"""
         # cluster/tasks lists a finished task with its exit status and endtime, a running one without both
         task = PVETask(None, UPID, summary={} if task_running else {"endtime": 1, "status": task_exitstatus})
         with (
             patch("pvecontrol.actions.node.PVECluster.create_from_config", return_value=self.cluster),
-            patch.object(self.cluster, "refresh"),
+            patch.object(self.cluster, "refresh", side_effect=refresh),
             patch("pvecontrol.actions.node.print_task", return_value=task),
             patch.object(PVEVm, "current_lock", autospec=True, side_effect=fake_current_lock(locks)),
             patch.object(PVEVm, "migrate", autospec=True, side_effect=fake_migrate(migrate_errors)) as migrate,
@@ -218,6 +226,21 @@ class EvacuateLockedVmTestcase(EvacuateBaseTestcase):
         assert list(calls) == [100, 105]
         assert any("Error migrating VM 100 (vm-100)" in msg and "VM is locked" in msg for msg in log.output)
         assert any("Migration failed for VM(s): 100" in msg for msg in log.output)
+
+    def test_source_node_goes_offline(self):
+        def node_goes_offline():
+            self.cluster.find_node("pve-devel-1").status = NodeStatus.OFFLINE
+
+        # No call reaches the node once it is not online: the VMs left are reported, not tried one after another
+        with self.assertLogs("root", level="ERROR") as log:
+            result, calls = self._evacuate(
+                ["pve-devel-1", "--online", "--exclude", "vmid", "^106$"], refresh=node_goes_offline
+            )
+        assert result.exit_code == 1
+        assert list(calls) == [100]
+        assert any("Node pve-devel-1 is not online anymore, stopping the evacuation" in msg for msg in log.output)
+        assert any("not fully evacuated, the node went offline before VM(s): 105" in msg for msg in log.output)
+        assert not any("Migration failed" in msg for msg in log.output)
 
 
 class EvacuateHaMaintenanceTestcase(EvacuateBaseTestcase):
@@ -425,6 +448,16 @@ class EvacuateHaMaintenanceModeTestcase(EvacuateHaMaintenanceBaseTestcase):
             "pvecontrol -c test ha maintenance-disable pve-devel-1"
         )
 
+    def test_filters_do_not_hold_back_the_drain(self):
+        # By design the HA manager drains every active HA VM: --filter selects among the VMs not managed by HA only
+        result, puts, migrated = self._evacuate_ha(["--online", "--filter", "vmid", "^100$"], answers="y\n")
+        assert result.exit_code == 0, result.output
+        assert len(puts) == 1
+        self.wait.assert_called_once()
+        assert migrated == []
+        assert self._logged("VM 105 (vm-105) is excluded by --filter / --exclude, skipping")
+        assert self._logged("No VM to migrate")
+
     def test_commands_use_the_config_file(self):
         result, _, _ = self._evacuate_ha(["--online"], config_file="/home/me/my config.yaml")
         assert result.exit_code == 0, result.output
@@ -486,7 +519,7 @@ class EvacuateHaMaintenanceModeTestcase(EvacuateHaMaintenanceBaseTestcase):
         assert result.exit_code == 0, result.output
         assert puts == []
         self.wait.assert_not_called()
-        assert "HA maintenance mode of node pve-devel-1 is not enabled, HA VM(s): 100, 106" in result.stdout
+        assert "no HA maintenance request for node pve-devel-1 (HA state online), HA VM(s): 100, 106" in result.stdout
         assert self._logged("the plan doesn't account for the HA VMs")
         assert self._logged("VM 100 (vm-100) is managed by HA (started), left to the HA manager")
         assert "Migrating VM 105" in result.stdout
@@ -515,6 +548,12 @@ class EvacuateAlreadyInHaMaintenanceTestcase(EvacuateHaMaintenanceBaseTestcase):
         assert self._logged("Node pve-devel-1 is already in HA state maintenance")
         self.wait.assert_called_once_with(self.cluster, "pve-devel-1", 900)
         assert migrated == [105]
+
+    def test_dry_run(self):
+        result, puts, _ = self._evacuate_ha(["--online", "--dry-run"], answers="y\n")
+        assert result.exit_code == 0, result.output
+        assert puts == []
+        assert "no HA maintenance request for node pve-devel-1 (HA state maintenance)" in result.stdout
 
 
 class EvacuateLeavingHaMaintenanceTestcase(EvacuateHaMaintenanceBaseTestcase):
