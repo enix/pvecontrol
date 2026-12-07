@@ -146,17 +146,7 @@ class StorageEvacuateTestcase(PVEControlTestcase):
         else:
             self.responses_get("/api2/json/access/permissions", data=self.permissions)
         online = {n["status"]["name"] for n in self.nodes if n["status"]["online"]}
-        for node in online:
-            url = f"https://host:8006/api2/json/nodes/{node}/storage"
-            if node in self.formats_unavailable:
-                rsps.get(url, status=500, json={"data": None})
-                continue
-            storages = []
-            for resource in self.storage_resources:
-                if resource["node"] == node:
-                    formats = PLUGIN_FORMATS.get(resource["plugintype"], ["raw"])
-                    storages.append({"storage": resource["storage"], "format": [dict.fromkeys(formats, 1), "raw"]})
-            rsps.get(url, json={"data": storages})
+        self._register_formats(rsps, online)
         for resource in self.storage_resources:
             if (resource["node"], resource["storage"]) in self.unavailable:
                 # As Proxmox answers for a storage it can't activate on the node
@@ -176,6 +166,20 @@ class StorageEvacuateTestcase(PVEControlTestcase):
         for vm in self.vms:
             if vm["node"] in online:
                 self.responses_get(f"/api2/json/nodes/{vm['node']}/qemu/{vm['vmid']}/config")
+
+    def _register_formats(self, rsps, online):
+        """nodes/{node}/storage?format=1 on the online nodes, failing on the ones in formats_unavailable"""
+        for node in online:
+            url = f"https://host:8006/api2/json/nodes/{node}/storage"
+            if node in self.formats_unavailable:
+                rsps.get(url, status=500, json={"data": None})
+                continue
+            storages = []
+            for resource in self.storage_resources:
+                if resource["node"] == node:
+                    formats = PLUGIN_FORMATS.get(resource["plugintype"], ["raw"])
+                    storages.append({"storage": resource["storage"], "format": [dict.fromkeys(formats, 1), "raw"]})
+            rsps.get(url, json={"data": storages})
 
     def _fake_move_disk(self, errors=None, kept=()):
         """PVEVm.move_disk() raising the API error of each VM in errors, by vmid, else removing the source volume
