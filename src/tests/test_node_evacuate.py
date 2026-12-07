@@ -57,6 +57,7 @@ class EvacuateBaseTestcase(PVEControlTestcase):
         locks=None,
         migrate_errors=None,
         refresh=None,
+        waited=None,
     ):
         """Run evacuate, locks are the locks read right before each migration, migrate_errors the API errors of the
         migrations, both by vmid, refresh what the cluster refresh after each migration does"""
@@ -65,7 +66,7 @@ class EvacuateBaseTestcase(PVEControlTestcase):
         with (
             patch("pvecontrol.actions.node.PVECluster.create_from_config", return_value=self.cluster),
             patch.object(self.cluster, "refresh", side_effect=refresh),
-            patch("pvecontrol.actions.node.print_task", return_value=task),
+            patch("pvecontrol.actions.node.print_task", return_value=task, side_effect=waited),
             patch.object(PVEVm, "current_lock", autospec=True, side_effect=fake_current_lock(locks)),
             patch.object(PVEVm, "migrate", autospec=True, side_effect=fake_migrate(migrate_errors)) as migrate,
         ):
@@ -229,6 +230,30 @@ class EvacuateLockedVmTestcase(EvacuateBaseTestcase):
         assert result.exit_code == 1
         assert list(calls) == [100]
         assert any("Node pve-devel-1 is not online anymore, stopping the evacuation" in msg for msg in log.output)
+        assert any("not fully evacuated, the node went offline before VM(s): 105" in msg for msg in log.output)
+        assert not any("Migration failed" in msg for msg in log.output)
+
+    def test_source_node_goes_offline_during_a_migration(self):
+        srcnode = self.cluster.find_node("pve-devel-1")
+        # What the cluster status says, refresh() reads it
+        status = {"pve-devel-1": NodeStatus.ONLINE}
+
+        def node_goes_offline(*_args):
+            status["pve-devel-1"] = NodeStatus.OFFLINE
+            return PVETask(None, UPID, summary={"endtime": 1, "status": "OK"})
+
+        def refresh():
+            srcnode.status = status["pve-devel-1"]
+
+        with self.assertLogs("root", level="ERROR") as log:
+            result, calls = self._evacuate(
+                ["pve-devel-1", "--online", "--wait", "--exclude", "vmid", "^106$"],
+                refresh=refresh,
+                waited=node_goes_offline,
+            )
+        assert result.exit_code == 1
+        assert list(calls) == [100]
+        # The lock of VM 105 is not read from the node: it went offline while the migration of VM 100 was waited for
         assert any("not fully evacuated, the node went offline before VM(s): 105" in msg for msg in log.output)
         assert not any("Migration failed" in msg for msg in log.output)
 
