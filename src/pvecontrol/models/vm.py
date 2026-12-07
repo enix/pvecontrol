@@ -53,6 +53,11 @@ class VmDisk:
     def unused(self):
         return self.key.startswith("unused")
 
+    @property
+    def cloudinit(self):
+        """A cloud-init drive, which Proxmox generates from the VM config"""
+        return bool(CLOUDINIT_VOLUME.search(self.volid))
+
 
 @dataclass(eq=False)
 class PVEVmData:

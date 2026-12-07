@@ -51,6 +51,11 @@ class DiskMove:
 )
 @click.option("--include-unused", is_flag=True, help="Move the unused disks (unusedN) of the VMs too")
 @click.option(
+    "--include-cloudinit",
+    is_flag=True,
+    help="Move the cloud-init drives of the VMs too, which Proxmox generates from the VM config",
+)
+@click.option(
     "--ignore-kind",
     is_flag=True,
     help="Allow target storages of the other kind than the source one: local to shared, or shared to local",
@@ -97,6 +102,7 @@ def evacuate(
     target,
     nodes,
     include_unused,
+    include_cloudinit,
     ignore_kind,
     keep_source,
     filters,
@@ -112,7 +118,16 @@ def evacuate(
     sources, shared = _source_storages(proxmox, storage, nodes)
     left = {reason: [] for reason in _LEFT_REASONS}
     moves = _select_disks(
-        proxmox, storage, sources, shared, nodes, include_unused, keep_source, filters, excludes, left
+        proxmox,
+        storage,
+        sources,
+        shared,
+        nodes,
+        (include_unused, include_cloudinit),
+        keep_source,
+        filters,
+        excludes,
+        left,
     )
     allowed = _privilege_check(proxmox)
     _check_vm_privilege(moves, allowed)
@@ -242,9 +257,10 @@ def _check_sources_freed(proxmox, sources, moved, left):
 
 # Each option of evacuate is an argument, they are most of the locals
 # pylint: disable-next=too-many-locals
-def _select_disks(proxmox, name, sources, shared, nodes, include_unused, keep_source, filters, excludes, left):
-    """The disks to move, in VM order. The ones evacuate leaves are added to left by reason, the volumes no VM
-    config references are only reported: Proxmox can move the disks of a VM only.
+def _select_disks(proxmox, name, sources, shared, nodes, kinds, keep_source, filters, excludes, left):
+    """The disks to move, in VM order. kinds tells whether the unused disks and the cloud-init drives are moved. The
+    ones evacuate leaves are added to left by reason, the volumes no VM config references are only reported: Proxmox
+    can move the disks of a VM only.
 
     The disks come from the configs of the VMs, read for every VM the storage may hold disks of. The storage content
     is no inventory: Proxmox silently drops from it the volumes of the VMs the user lacks VM.Config.Disk on.
@@ -280,7 +296,7 @@ def _select_disks(proxmox, name, sources, shared, nodes, include_unused, keep_so
                 continue
             disks = [disk for disk in vm.disks if disk.storage == name]
             referenced.update(_volume_name(disk.volid) for disk in disks)
-            moves += _select_vm_disks(vm, disks, volumes, include_unused, keep_source, left)
+            moves += _select_vm_disks(vm, disks, volumes, kinds, keep_source, left)
         _log_unreferenced(source, volumes, referenced, nodes, proxmox)
     # The templates go last: the linked clones of a template moved before it free its base image, which Proxmox can't
     # delete while a clone uses it. Their config tells, cluster/resources lags a few seconds behind a new template
@@ -288,7 +304,8 @@ def _select_disks(proxmox, name, sources, shared, nodes, include_unused, keep_so
     return moves
 
 
-def _select_vm_disks(vm, disks, volumes, include_unused, keep_source, left):
+def _select_vm_disks(vm, disks, volumes, kinds, keep_source, left):
+    include_unused, include_cloudinit = kinds
     moves = []
     for disk in disks:
         volume = volumes.get(_volume_name(disk.volid))
@@ -297,6 +314,14 @@ def _select_vm_disks(vm, disks, volumes, include_unused, keep_source, left):
         move = DiskMove(vm, disk, disk.size or (volume.size if volume else 0))
         if disk.unused and not include_unused:
             logging.info("Disk %s of VM %s (%s) is unused, use --include-unused to move it", disk.key, vm.vmid, vm.name)
+        # Proxmox generates it from the VM config, it holds nothing to keep: left without failing the evacuation
+        elif disk.cloudinit and not include_cloudinit:
+            logging.info(
+                "Disk %s of VM %s (%s) is a cloud-init drive, use --include-cloudinit to move it",
+                disk.key,
+                vm.vmid,
+                vm.name,
+            )
         # PVE refuses to move a disk of a locked VM (backup, snapshot...)
         elif vm.lock:
             logging.warning("VM %s (%s) is locked (%s), skipping disk %s", vm.vmid, vm.name, vm.lock, disk.key)

@@ -279,14 +279,13 @@ class LocalStorageTestcase(StorageEvacuateTestcase):
         result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1"])
         assert result.exit_code == 0, result.output
         # local-zfs is the only local storage of the node holding VM disks: not local-dir, not the shared ones
-        assert sorted(calls) == [
-            (100, "efidisk0", "local-zfs", True),
-            (100, "ide2", "local-zfs", True),
-            (100, "scsi0", "local-zfs", True),
-        ]
+        assert sorted(calls) == [(100, "efidisk0", "local-zfs", True), (100, "scsi0", "local-zfs", True)]
         assert "Moving disk scsi0 (local-lvm:vm-100-disk-0, 10.0 GiB) of VM 100" in result.output
         assert "The source volumes are deleted once copied" in result.output
         assert self._logged("Disk unused0 of VM 100 (vm-100) is unused, use --include-unused")
+        # Still a disk of the VM, not an orphan volume
+        assert self._logged("Disk ide2 of VM 100 (vm-100) is a cloud-init drive, use --include-cloudinit to move it")
+        assert not self._logged("vm-100-cloudinit is not a disk")
         assert self._logged("Volume local-lvm:vm-999-disk-0 belongs to no VM")
         assert self._logged("Volume local-lvm:vm-102-disk-0 on node pve-devel-1 belongs to VM 102, which is on node")
 
@@ -294,8 +293,15 @@ class LocalStorageTestcase(StorageEvacuateTestcase):
         result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1", "--include-unused", "--keep-source"])
         assert result.exit_code == 0, result.output
         assert (100, "unused0", "local-zfs", False) in calls
-        assert len(calls) == 4
+        assert len(calls) == 3
         assert "The source volumes are kept as unused disks" in result.output
+
+    def test_include_cloudinit(self):
+        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1", "--include-cloudinit"])
+        assert result.exit_code == 0, result.output
+        assert (100, "ide2", "local-zfs", True) in calls
+        assert len(calls) == 3
+        assert not self._logged("is a cloud-init drive")
 
     def test_nothing_to_move(self):
         # local-lvm of pve-devel-2 holds no disk: no target needed
@@ -309,7 +315,7 @@ class LocalStorageTestcase(StorageEvacuateTestcase):
         result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1", "--ignore-kind", "ceph", "local-dir"])
         assert result.exit_code == 0, result.output
         assert {storage for _, _, storage, _ in calls} == {"ceph"}
-        assert len(calls) == 3
+        assert len(calls) == 2
         assert self._logged("Target storage local-dir on node pve-devel-1 does not hold VM disks")
         assert not self._logged("the source storage is local")
 
@@ -318,7 +324,7 @@ class LocalStorageTestcase(StorageEvacuateTestcase):
         next(s for s in self.cluster.storages if (s.node, s.storage) == ("pve-devel-2", "local-zfs")).status = "unknown"
         result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1", "local-zfs"])
         assert result.exit_code == 0, result.output
-        assert len(calls) == 3
+        assert len(calls) == 2
         assert not self._logged("Target storage local-zfs on node pve-devel-2")
 
     def test_explicit_target_of_other_kind(self):
@@ -328,7 +334,7 @@ class LocalStorageTestcase(StorageEvacuateTestcase):
         assert self._logged("Target storage ceph on node pve-devel-1 is shared, the source storage is local")
         assert self._logged("Target storage local-dir on node pve-devel-1 does not hold VM disks")
         assert self._logged("Target storage local-lvm is the source storage")
-        assert self._logged("not fully evacuated, no target storage for disk(s): 100/scsi0, 100/efidisk0, 100/ide2")
+        assert self._logged("not fully evacuated, no target storage for disk(s): 100/scsi0, 100/efidisk0")
 
 
 class FullTargetTestcase(StorageEvacuateTestcase):
@@ -337,7 +343,7 @@ class FullTargetTestcase(StorageEvacuateTestcase):
     local_zfs_disk = 100 * GIB - 10 * GIB - 10 * GIB - 6 * MIB
 
     def test_space_is_accounted(self):
-        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1"])
+        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1", "--include-cloudinit"])
         assert result.exit_code == 1
         assert [call[:2] for call in calls] == [(100, "scsi0"), (100, "efidisk0")]
         assert self._logged("No target storage with 4.0 MiB free on node pve-devel-1 for disk ide2")
@@ -346,7 +352,7 @@ class FullTargetTestcase(StorageEvacuateTestcase):
     def test_diskminimum(self):
         # No reserve leaves room for everything
         self.cluster.config["storage"]["diskminimum"] = 0
-        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1"])
+        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1", "--include-cloudinit"])
         assert result.exit_code == 0
         assert len(calls) == 3
 
@@ -355,7 +361,9 @@ class FullThickTargetTestcase(FullTargetTestcase):
 
     def test_thin_ignore_reserve_on_thick(self):
         # local-zfs is not sparse: its reserve is kept
-        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1", "--thin-ignore-reserve"])
+        result, calls = self._evacuate(
+            ["local-lvm", "--node", "pve-devel-1", "--include-cloudinit", "--thin-ignore-reserve"]
+        )
         assert result.exit_code == 1
         assert len(calls) == 2
 
@@ -363,7 +371,9 @@ class FullThickTargetTestcase(FullTargetTestcase):
         self.storage_configs = [
             {**config, "sparse": 1} if config["type"] == "zfspool" else config for config in STORAGE_CONFIGS
         ]
-        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1", "--thin-ignore-reserve"])
+        result, calls = self._evacuate(
+            ["local-lvm", "--node", "pve-devel-1", "--include-cloudinit", "--thin-ignore-reserve"]
+        )
         assert result.exit_code == 0, result.output
         assert len(calls) == 3
         assert self._logged("Storage local-zfs is thin provisioned, its reserve is ignored")
@@ -510,7 +520,7 @@ class SharedStorageTestcase(StorageEvacuateTestcase):
             node.status = status["pve-devel-1"]
 
         result, calls = self._evacuate(
-            ["local-lvm", "--node", "pve-devel-1"], refresh=refresh, waited=node_goes_offline
+            ["local-lvm", "--node", "pve-devel-1", "--include-cloudinit"], refresh=refresh, waited=node_goes_offline
         )
         assert result.exit_code == 1
         assert [disk for _, disk, *_ in calls] == ["scsi0"]
@@ -806,6 +816,8 @@ class VmDiskTestcase(PVEControlTestcase):
         assert disks["scsi0"].storage == "local-lvm"
         assert disks["unused0"].unused
         assert disks["unused0"].size == 0
+        assert disks["ide2"].cloudinit and not disks["scsi0"].cloudinit
+        assert VmDisk("ide2", "local:9012/vm-9012-cloudinit.qcow2", 0).cloudinit
         assert not vm.has_snapshots
 
     @responses.activate

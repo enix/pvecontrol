@@ -75,6 +75,7 @@ Added while iterating on the first version:
 | Disk inventory | The disks come from the configs of the VMs of the nodes in scope (1 call per VM), the storage content only reports the orphan volumes and gives the size of an unused disk: a token without `VM.Config.Disk` once saw an empty content on enix-proxmox-2, and nothing to move |
 | Privileges | Read once before the plan. `VM.Config.Disk` missing on a VM with a disk to move: exit 1, naming the VMs to `--exclude`. A storage without `Datastore.AllocateSpace` is no target. When the privileges can't be read, they are not checked, with a warning, and Proxmox refuses what is not allowed |
 | Stale / orphan contents | `--include-unused` moves the `unusedN` disks, off by default. The volumes no VM config references are only reported with a warning, never moved, and don't fail the command |
+| Cloud-init drives | Left on the storage by default, with an info message, without failing the command; `--include-cloudinit` moves them, like `--include-unused` for the unused disks: Proxmox generates them from the VM config, they hold nothing to keep (`VmDisk.cloudinit`, the `vm-<vmid>-cloudinit` name) |
 | Source volume | Deleted once copied (`delete=1`); `--keep-source` keeps it as `unusedN` |
 | Local storage scope | A local storage is a different storage on each node under one name: `--node` is mandatory, repeatable. On a shared storage, `--node` restricts to the VMs of those nodes |
 | Space accounting | The full size of the disk, `size=` of its VM config, never the space it uses on the storage, which is not reliable to prevent overcommit (a sparse raw file is listed at its used size). The storage listing only for a disk without `size=` (an unused disk) |
@@ -90,7 +91,8 @@ Added while iterating on the first version:
 ## Command
 
 ```
-pvecontrol storage evacuate STORAGE [TARGET]... [--node NODE]... [--include-unused] [--ignore-kind] [--keep-source]
+pvecontrol storage evacuate STORAGE [TARGET]... [--node NODE]... [--include-unused] [--include-cloudinit] [--ignore-kind]
+    [--keep-source]
     [--filter COLUMN REGEXP]... [--exclude COLUMN REGEXP]... [--format raw|qcow2|vmdk] [--dry-run] [--force]
     [--thin-ignore-reserve] [-f]
 ```
@@ -110,8 +112,9 @@ pvecontrol storage evacuate STORAGE [TARGET]... [--node NODE]... [--include-unus
    - on a node not online, with volumes on the storage: left (its config can't be read), with a warning;
    - otherwise each disk of its current config on the storage (`PVEVm.disks`: `ide|sata|scsi|virtio N`, `efidisk0`,
      `tpmstate0`, `unusedN`; CD-ROMs other than cloud-init, empty drives and passed through devices excluded) is:
-     unused without `--include-unused`: skipped (info); VM locked: left; `tpmstate0` of a running VM: left; VM with
-     snapshots without `--keep-source`: left; else to move.
+     unused without `--include-unused`: skipped (info); cloud-init drive without `--include-cloudinit`: skipped (info);
+     VM locked: left; `tpmstate0` of a running VM: left; VM with snapshots without `--keep-source`: left; else to
+     move.
    - The volumes matched by no disk are reported: no VM, a VM of another node (local storage), or not in the current
      config (snapshot or suspend state, lost volume). Volumes and disks are matched on their name without storage nor
      base image (`_volume_name()`).
