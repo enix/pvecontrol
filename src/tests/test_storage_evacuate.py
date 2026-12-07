@@ -123,8 +123,9 @@ class StorageEvacuateTestcase(PVEControlTestcase):
     permissions = {"/": {"VM.Config.Disk": 1, "Datastore.AllocateSpace": 1}}
     # The (node, storage) pairs whose content can't be read
     unavailable = ()
-    # The digest passed to each move_disk call of the last run, by vmid
+    # The digest and the format passed to each move_disk call of the last run, by vmid
     digests = None
+    formats = None
 
     def _register_api(self, rsps):
         """The routes evacuate reads: the content of the storages and the config of the VMs, on online nodes only,
@@ -163,7 +164,8 @@ class StorageEvacuateTestcase(PVEControlTestcase):
         """PVEVm.move_disk() raising the API error of each VM in errors, by vmid, else removing the source volume
         from the storage when asked to, except for the VMs in kept, as Proxmox does for a base image in use"""
 
-        def move_disk(vm, disk, _storage, delete=True, digest=None):  # pylint: disable=unused-argument
+        # pylint: disable-next=unused-argument
+        def move_disk(vm, disk, _storage, delete=True, digest=None, disk_format=None):
             if vm.vmid in (errors or {}):
                 raise proxmoxer.core.ResourceException(500, "Internal Server Error", errors[vm.vmid])
             volid = vm.config[disk].split(",")[0]
@@ -226,6 +228,7 @@ class StorageEvacuateTestcase(PVEControlTestcase):
         assert all(call.kwargs["wait"] for call in print_task.call_args_list)
         calls = [(c.args[0].vmid, c.args[1], c.args[2], c.kwargs["delete"]) for c in move_disk.call_args_list]
         self.digests = {c.args[0].vmid: c.kwargs["digest"] for c in move_disk.call_args_list}
+        self.formats = {c.args[0].vmid: c.kwargs["disk_format"] for c in move_disk.call_args_list}
         return result, calls
 
     def _logged(self, text):
@@ -423,6 +426,31 @@ class SharedStorageTestcase(StorageEvacuateTestcase):
         assert result.exit_code == 1
         assert calls == [(101, "scsi0", "nfs", True)]
         assert self._logged("Can't read the storage configuration, the reserve is kept on every target")
+
+    def test_format(self):
+        result, calls = self._evacuate(["ceph", "--format", "qcow2"])
+        assert result.exit_code == 0, result.output
+        assert calls == [(101, "scsi0", "nfs", True), (102, "virtio0", "nfs", True)]
+        assert self.formats == {101: "qcow2", 102: "qcow2"}
+        assert "from ceph to nfs as qcow2" in result.output
+        # Without --format, Proxmox picks the format
+        self._evacuate(["ceph"])
+        assert self.formats == {101: None, 102: None}
+
+    def test_format_not_stored_by_target(self):
+        # local-lvm (lvmthin) and local-zfs store raw disks only
+        result, calls = self._evacuate(["ceph", "--ignore-kind", "--format", "qcow2", "local-*", "nfs2"])
+        assert result.exit_code == 0, result.output
+        assert {storage for _, _, storage, _ in calls} == {"nfs2"}
+        assert self._logged("Target storage local-lvm on node pve-devel-1 does not store qcow2 disks")
+        assert self._logged("Target storage local-zfs on node pve-devel-2 does not store qcow2 disks")
+
+    def test_format_without_storage_config(self):
+        self.storage_configs = None
+        result, calls = self._evacuate(["ceph", "--format", "vmdk"])
+        assert result.exit_code == 0, result.output
+        assert len(calls) == 2
+        assert self._logged("Can't read the storage configuration, the LVM storages are taken as storing raw disks")
 
     def test_node_option(self):
         result, calls = self._evacuate(["ceph", "--node", "pve-devel-1"])
@@ -710,6 +738,15 @@ class VmDiskTestcase(PVEControlTestcase):
         assert thin("dir") and thin("nfs", preallocation="metadata") and thin("cifs", preallocation="off")
         assert not thin("nfs", preallocation="full") and not thin("dir", preallocation="falloc")
 
+    def test_image_formats(self):
+        def formats(plugintype, **config):
+            return PVEStorage(None, plugintype=plugintype).image_formats(config)
+
+        assert formats("dir") == formats("nfs") == {"raw", "qcow2", "vmdk"}
+        assert formats("lvmthin") == formats("rbd") == formats("zfspool") == formats("btrfs") == {"raw"}
+        assert formats("lvm") == {"raw"}
+        assert formats("lvm", **{"snapshot-as-volume-chain": 1}) == {"raw", "qcow2"}
+
     def test_parse_size(self):
         assert parse_size("10G") == 10 * GIB
         assert parse_size("4M") == 4 * MIB
@@ -739,3 +776,5 @@ class VmDiskTestcase(PVEControlTestcase):
         assert parse_qs(responses.calls[0].request.body) == {"disk": ["scsi0"], "storage": ["ceph"], "delete": ["1"]}
         vm.move_disk("scsi0", "ceph", delete=False)
         assert parse_qs(responses.calls[1].request.body)["delete"] == ["0"]
+        vm.move_disk("scsi0", "nfs", disk_format="qcow2")
+        assert parse_qs(responses.calls[2].request.body)["format"] == ["qcow2"]

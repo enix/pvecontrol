@@ -186,15 +186,18 @@ class PVEVm(PVEVmData):
         self.lock = self._config.get("lock", "")
         return self._config
 
-    def move_disk(self, disk, storage, delete=True, digest=None):
+    def move_disk(self, disk, storage, delete=True, digest=None, disk_format=None):
         """Move a disk of the VM to another storage, live when the VM runs, return the UPID of the move task.
 
         With delete, the source volume is removed once copied, else Proxmox keeps it as an unused disk. With the digest
-        of the config read, Proxmox refuses the move if the config changed since.
+        of the config read, Proxmox refuses the move if the config changed since. Without disk_format, the disk keeps
+        its format when the target storage stores it, else it takes the default format of the target.
         """
         options = {"disk": disk, "storage": storage, "delete": int(delete)}
         if digest:
             options["digest"] = digest
+        if disk_format:
+            options["format"] = disk_format
         return self._api.nodes(self.node).qemu(self.vmid).move_disk.post(**options)
 
     def current_lock(self):
