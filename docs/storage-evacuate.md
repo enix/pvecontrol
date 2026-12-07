@@ -49,6 +49,10 @@ Added while iterating on the first version:
   Proxmox silently drops from it the volumes of the VMs the user lacks `VM.Config.Disk` on, unless it holds
   `Datastore.Allocate` on the storage (`PVE::Storage::check_volume_access()`): it is no inventory of the disks.
 - `GET /nodes/{node}/qemu/{vmid}/config`: the disks of the VM. A VM with snapshots has a `parent` key.
+- `GET /nodes/{node}/storage?format=1`: the storages of a node, with the formats of the VM disk images each one
+  stores, computed by Proxmox from the plugin and the storage config: `"format": [{"raw": 1, "qcow2": 1}, "raw"]`
+  (supported, default), and `"formats": {"default": "raw", "supported": ["raw"]}` in the newer form. Only the storages
+  the user holds `Datastore.Audit` or `Datastore.AllocateSpace` on are listed.
 - `GET /access/permissions`: the privileges of the user or token on the top level paths, the paths of the ACLs and
   of the pool members, those where it holds any; a privilege maps to its propagate flag. A path not listed inherits
   from its closest listed parent, the privileges that propagate only.
@@ -75,7 +79,7 @@ Added while iterating on the first version:
 | Local storage scope | A local storage is a different storage on each node under one name: `--node` is mandatory, repeatable. On a shared storage, `--node` restricts to the VMs of those nodes |
 | Space accounting | The full size of the disk, `size=` of its VM config, never the space it uses on the storage, which is not reliable to prevent overcommit (a sparse raw file is listed at its used size). The storage listing only for a disk without `size=` (an unused disk) |
 | Reserve | `storage.diskminimum` in the configuration, in bytes, 10 GiB by default, global and per cluster like `node.memoryminimum`. A target keeps it free |
-| Disk format | `--format` (raw, qcow2 or vmdk), passed to `move_disk`. Proxmox moves a disk to a format its target doesn't store in the default format of the target (raw), with a line in the task log only, the task ending OK: with `--format`, only the targets storing it are used (`PVEStorage.image_formats()`: `dir`, `nfs`, `cifs`, `glusterfs` store the 3, an `lvm` storage qcow2 too with `snapshot-as-volume-chain`, the others raw). Without it, a disk keeps its format when its target stores it |
+| Disk format | `--format` (raw, qcow2 or vmdk), passed to `move_disk`. Proxmox moves a disk to a format its target doesn't store in the default format of the target (raw), with a line in the task log only, the task ending OK: with `--format`, only the targets storing it are used, as `GET /nodes/{node}/storage?format=1` tells (`PVECluster.storage_formats()`, 1 call per node holding targets, with `--format` only): no format table to maintain in pvecontrol, Proxmox knows the plugins and their options (`snapshot-as-volume-chain`). A target on a node where they can't be read, or missing from the list, is skipped. Without it, a disk keeps its format when its target stores it |
 | Thin targets | `--thin-ignore-reserve` drops the reserve on thin provisioned targets. When `GET /storage` is refused, the reserve is kept everywhere, with a warning |
 | Storage kind | A target is of the same kind (local / shared) as the source; `--ignore-kind` lifts it. A disk of an HA VM moved from a shared to a local storage is logged with a warning |
 | VM status | Every VM, running or stopped: `move_disk` handles both, no `--online` nor `--no-skip-stopped` |
@@ -156,8 +160,8 @@ Not changed: `PVECluster.refresh()` reading the HA status needs `Sys.Audit` on `
 |------|--------|
 | `actions/storage.py` | The `evacuate` command and its helpers |
 | `models/vm.py` | `VmDisk`, `parse_size()`, `PVEVm.disks`, `has_snapshots`, `move_disk()` (with `disk_format`), `vm_selected()` (moved from `actions/node.py`) |
-| `models/storage.py` | `PVEStorage.free`, `has_content()`, `thin_provisioned()`, `image_formats()` |
-| `models/cluster.py` | `storage_configs` (lazy `GET /storage`), `permissions` (lazy `GET /access/permissions`) and `has_privilege()`, `storage` section passed to the cluster config |
+| `models/storage.py` | `PVEStorage.free`, `has_content()`, `thin_provisioned()` |
+| `models/cluster.py` | `storage_configs` (lazy `GET /storage`), `permissions` (lazy `GET /access/permissions`) and `has_privilege()`, `storage_formats()` (`GET /nodes/{node}/storage?format=1`), `storage` section passed to the cluster config |
 | `config.py`, `config_default.yaml` | `storage.diskminimum`, global and per cluster |
 | `tests/test_storage_evacuate.py` | Local, shared, full and thin targets, offline node, model tests |
 | `tests/testcase.py` | `fake_current_lock()` shared with `test_node_evacuate.py`, `diskminimum` in the test config |
@@ -200,10 +204,14 @@ On pve-devel-r1az2-2, with a throwaway running VM (9995, a 1 GiB raw disk on `pv
 - Without `--format`, from `local` back to `pvelvm`: the qcow2 disk became raw, live.
 - `move_disk` with `format=qcow2` to `vgpve`, through the API: Proxmox logs "format 'qcow2' is not supported by the
   target storage 'vgpve' - using 'raw' instead" and ends the task OK, hence the target filter.
+- `GET /nodes/pve-devel-r1az2-2/storage?format=1` gives `[{"raw": 1}, "raw"]` for `pvelvm` and `vgpve`,
+  `[{"qcow2": 1, "subvol": 1, "raw": 1, "vmdk": 1}, "raw"]` for `local`, and with `storage=pvelvm` the newer
+  `formats` key too: the target filter reads it since, in place of a table of the formats of each plugin.
 
 ## Still to check
 
 - `move_disk` of a cloud-init drive.
 - The `delete` refusal on a VM with snapshots, to confirm the `parent` approximation.
 - `GET /storage` with a token holding only the pvecontrol minimal privileges.
-- `--format qcow2` to an `lvm` storage with `snapshot-as-volume-chain`, and `--format vmdk` of a live disk.
+- `--format vmdk` of a live disk.
+- The `formats` key in the list of the storages of a node, without `storage=`: read when there, else `format`.
