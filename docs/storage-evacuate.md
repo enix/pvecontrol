@@ -46,7 +46,12 @@ Added while iterating on the first version:
 - `GET /nodes/{node}/storage/{storage}/content?content=images`: the volumes, with `volid`, `vmid`, `size`
   (the virtual size of a qcow2 image, but the file length of a sparse raw file), `used`. A linked clone volume is listed `local:9000/base-9000-disk-0.qcow2/100/vm-100-disk-0.qcow2`
   on a directory storage, the config names it the same way, an LVM storage lists `local-lvm:vm-100-disk-0`.
+  Proxmox silently drops from it the volumes of the VMs the user lacks `VM.Config.Disk` on, unless it holds
+  `Datastore.Allocate` on the storage (`PVE::Storage::check_volume_access()`): it is no inventory of the disks.
 - `GET /nodes/{node}/qemu/{vmid}/config`: the disks of the VM. A VM with snapshots has a `parent` key.
+- `GET /access/permissions`: the privileges of the user or token on the top level paths, the paths of the ACLs and
+  of the pool members, those where it holds any; a privilege maps to its propagate flag. A path not listed inherits
+  from its closest listed parent, the privileges that propagate only.
 - `GET /storage`: the datacenter storage configuration, needs `Datastore.Audit` on the storages. Holds `sparse`
   (zfspool) and `preallocation` (file storages), not in `cluster/resources`.
 
@@ -63,6 +68,8 @@ Added while iterating on the first version:
 
 | Question | Decision |
 |----------|----------|
+| Disk inventory | The disks come from the configs of the VMs of the nodes in scope (1 call per VM), the storage content only reports the orphan volumes and gives the size of an unused disk: a token without `VM.Config.Disk` once saw an empty content on enix-proxmox-2, and nothing to move |
+| Privileges | Read once before the plan. `VM.Config.Disk` missing on a VM with a disk to move: exit 1, naming the VMs to `--exclude`. A storage without `Datastore.AllocateSpace` is no target. When the privileges can't be read, they are not checked, with a warning, and Proxmox refuses what is not allowed |
 | Stale / orphan contents | `--include-unused` moves the `unusedN` disks, off by default. The volumes no VM config references are only reported with a warning, never moved, and don't fail the command |
 | Source volume | Deleted once copied (`delete=1`); `--keep-source` keeps it as `unusedN` |
 | Local storage scope | A local storage is a different storage on each node under one name: `--node` is mandatory, repeatable. On a shared storage, `--node` restricts to the VMs of those nodes |
@@ -133,6 +140,10 @@ Fixed after the Copilot review of PR #127:
   the previous move: this also covers 2 storages on the same file system, which pvecontrol can't tell apart.
 - A source storage that can't be listed again at the end makes the command exit 1.
 
+Fixed after a run on enix-proxmox-2, whose token lacked `VM.Config.Disk`: the storage content was empty, the command
+found no disk to move and exited 0. The disks are taken from the VM configs since, and the privileges are checked
+before the plan.
+
 Not changed: `PVECluster.refresh()` reading the HA status needs `Sys.Audit` on `/`, the minimal pvecontrol privilege.
 
 ## Implementation
@@ -142,7 +153,7 @@ Not changed: `PVECluster.refresh()` reading the HA status needs `Sys.Audit` on `
 | `actions/storage.py` | The `evacuate` command and its helpers |
 | `models/vm.py` | `VmDisk`, `parse_size()`, `PVEVm.disks`, `has_snapshots`, `move_disk()`, `vm_selected()` (moved from `actions/node.py`) |
 | `models/storage.py` | `PVEStorage.free`, `has_content()`, `thin_provisioned()` |
-| `models/cluster.py` | `storage_configs` (lazy `GET /storage`), `storage` section passed to the cluster config |
+| `models/cluster.py` | `storage_configs` (lazy `GET /storage`), `permissions` (lazy `GET /access/permissions`) and `has_privilege()`, `storage` section passed to the cluster config |
 | `config.py`, `config_default.yaml` | `storage.diskminimum`, global and per cluster |
 | `tests/test_storage_evacuate.py` | Local, shared, full and thin targets, offline node, model tests |
 | `tests/testcase.py` | `fake_current_lock()` shared with `test_node_evacuate.py`, `diskminimum` in the test config |

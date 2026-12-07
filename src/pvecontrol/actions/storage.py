@@ -106,8 +106,10 @@ def evacuate(
     moves = _select_disks(
         proxmox, storage, sources, shared, nodes, include_unused, keep_source, filters, excludes, left
     )
+    allowed = _privilege_check(proxmox)
+    _check_vm_privilege(moves, allowed)
     # Without a kind to match, any storage holding VM disks is a target
-    targets = _find_targets(proxmox, storage, None if ignore_kind else shared, target, nodes)
+    targets = _find_targets(proxmox, storage, None if ignore_kind else shared, target, nodes, allowed)
     reserves = _reserves(proxmox, targets, thin_ignore_reserve)
     plan = _place(moves, targets, reserves, shared, left)
 
@@ -233,28 +235,39 @@ def _check_sources_freed(proxmox, sources, moved, left):
 # pylint: disable-next=too-many-locals
 def _select_disks(proxmox, name, sources, shared, nodes, include_unused, keep_source, filters, excludes, left):
     """The disks to move, in VM order. The ones evacuate leaves are added to left by reason, the volumes no VM
-    config references are only reported: Proxmox can move the disks of a VM only"""
+    config references are only reported: Proxmox can move the disks of a VM only.
+
+    The disks come from the configs of the VMs, read for every VM the storage may hold disks of. The storage content
+    is no inventory: Proxmox silently drops from it the volumes of the VMs the user lacks VM.Config.Disk on.
+    """
     moves = []
     for source in sources:
         volumes = {_volume_name(volume.volid): volume for volume in _images(proxmox, source)}
         # A local storage holds the disks of the VMs of its node, a shared one of the VMs of every node
         scope = (set(nodes) or None) if shared else {source.node}
-        owners = {int(volume.vmid) for volume in volumes.values() if volume.vmid is not None}
+        listed = {}
+        for volname, volume in volumes.items():
+            if volume.vmid is not None:
+                listed.setdefault(int(volume.vmid), []).append(volname)
         referenced = set()
         for vm in sorted(proxmox.vms, key=lambda vm: vm.vmid):
-            if vm.vmid not in owners or (scope is not None and vm.node not in scope):
+            if scope is not None and vm.node not in scope:
                 continue
-            mine = [n for n, volume in volumes.items() if volume.vmid is not None and int(volume.vmid) == vm.vmid]
+            mine = listed.get(vm.vmid, [])
             # An excluded VM is left on purpose: it doesn't make the evacuation fail
             if not vm_selected(vm, filters, excludes):
-                logging.info("VM %s (%s) is excluded by --filter / --exclude, skipping", vm.vmid, vm.name)
+                if mine:
+                    logging.info("VM %s (%s) is excluded by --filter / --exclude, skipping", vm.vmid, vm.name)
                 referenced.update(mine)
                 continue
             if not proxmox.is_node_online(vm.node):
-                # Its config can't be read, nor its disks moved
-                logging.warning("VM %s (%s) is on node %s, which is not online, skipping", vm.vmid, vm.name, vm.node)
+                # Its config can't be read, nor its disks moved: only the storage content tells it has some
                 referenced.update(mine)
-                left["offline"].append(f"{vm.vmid} ({len(mine)} volume(s))")
+                if mine:
+                    logging.warning(
+                        "VM %s (%s) is on node %s, which is not online, skipping", vm.vmid, vm.name, vm.node
+                    )
+                    left["offline"].append(f"{vm.vmid} ({len(mine)} volume(s))")
                 continue
             disks = [disk for disk in vm.disks if disk.storage == name]
             referenced.update(_volume_name(disk.volid) for disk in disks)
@@ -319,9 +332,32 @@ def _log_unreferenced(source, volumes, referenced, nodes, proxmox):
     logging.debug("Volumes of storage %s read on node %s: %s", source.storage, source.node, list(volumes))
 
 
-def _find_targets(proxmox, name, shared, patterns, nodes):
+def _privilege_check(proxmox):
+    """A function telling whether the user or token holds a privilege on a path. It allows everything when the
+    privileges can't be read: Proxmox then refuses what is not allowed"""
+    try:
+        permissions = proxmox.permissions
+    except proxmoxer.core.ResourceException as e:
+        logging.warning("Can't read the privileges of the user, they are not checked: %s", e)
+        return lambda _path, _privilege: True
+    logging.debug("Privileges of the user: %s", permissions)
+    return proxmox.has_privilege
+
+
+def _check_vm_privilege(moves, allowed):
+    """Exit when the user lacks VM.Config.Disk on a VM to move a disk of: Proxmox refuses the move"""
+    denied = sorted({move.vm.vmid for move in moves if not allowed(f"/vms/{move.vm.vmid}", "VM.Config.Disk")})
+    if denied:
+        logging.error(
+            "The VM.Config.Disk privilege is needed to move the disks of VM(s) %s, exclude them with --exclude",
+            ", ".join(str(vmid) for vmid in denied),
+        )
+        sys.exit(1)
+
+
+def _find_targets(proxmox, name, shared, patterns, nodes, allowed):
     """The storages that can hold the disks: of the kind given by shared (local or shared, any if None), available
-    on an online node, one of nodes when given, and holding VM disks"""
+    on an online node, one of nodes when given, holding VM disks, and where allowed tells the user can allocate"""
     # A disk only goes to a storage of the node of its VM: the storages of the other nodes are not even considered
     candidates = [
         s
@@ -342,6 +378,8 @@ def _find_targets(proxmox, name, shared, patterns, nodes):
     explicit = bool(patterns)
     for storage in {(s.node, s.storage): s for s in candidates}.values():
         reason = _not_a_target(storage, shared)
+        if reason is None and not allowed(f"/storage/{storage.storage}", "Datastore.AllocateSpace"):
+            reason = "needs the Datastore.AllocateSpace privilege"
         if reason is None:
             targets.append(storage)
         elif explicit:

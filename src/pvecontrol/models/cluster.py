@@ -41,6 +41,7 @@ class PVECluster:
         self._acls = None
         self._crs = None
         self._storage_configs = None
+        self._permissions = None
         # With a password, ProxmoxAPI authenticates right away; with a token, the first call does
         try:
             self.api = ProxmoxAPI(host, timeout=timeout, verify_ssl=verify_ssl, **auth)
@@ -402,6 +403,27 @@ class PVECluster:
         if self._storage_configs is None:
             self._storage_configs = {storage["storage"]: storage for storage in self.api.storage.get()}
         return self._storage_configs
+
+    @property
+    def permissions(self):
+        """The privileges of the user or token (/access/permissions), by path: of the top level paths, of the paths of
+        the ACLs and of the pool members, those where it holds any. Each privilege maps to its propagate flag"""
+        if self._permissions is None:
+            self._permissions = self.api.access.permissions.get()
+        return self._permissions
+
+    def has_privilege(self, path, privilege):
+        """Tell whether the user or token holds privilege on path, or inherits it from the closest parent path listed
+        by /access/permissions, which only lists some paths"""
+        permissions = self.permissions
+        if path in permissions:
+            return privilege in permissions[path]
+        while path != "/":
+            path = path.rsplit("/", 1)[0] or "/"
+            if path in permissions:
+                # A privilege that does not propagate applies to its own path only
+                return bool(permissions[path].get(privilege))
+        return False
 
     @property
     def backup_jobs(self):
