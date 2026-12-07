@@ -73,6 +73,13 @@ class DiskMove:
     "excludes",
     help_text="Leave the disks of the VMs whose column matches the regex on the storage (can be set multiple times)",
 )
+@click.option(
+    "--format",
+    "disk_format",
+    type=click.Choice(["raw", "qcow2", "vmdk"]),
+    help="Format of the moved disks: only the target storages that store it are used. By default, a disk keeps its "
+    "format when its target stores it, else it takes the default format of the target",
+)
 @click.option("--dry-run", is_flag=True, help="Dry run, do not move the disks for real")
 @click.option("--force", is_flag=True, help="Do not ask for confirmation before moving the disks")
 @click.option(
@@ -94,6 +101,7 @@ def evacuate(
     keep_source,
     filters,
     excludes,
+    disk_format,
     dry_run,
     force,
     thin_ignore_reserve,
@@ -109,7 +117,7 @@ def evacuate(
     allowed = _privilege_check(proxmox)
     _check_vm_privilege(moves, allowed)
     # Without a kind to match, any storage holding VM disks is a target
-    targets = _find_targets(proxmox, storage, None if ignore_kind else shared, target, nodes, allowed)
+    targets = _find_targets(proxmox, storage, None if ignore_kind else shared, target, nodes, allowed, disk_format)
     reserves = _reserves(proxmox, targets, thin_ignore_reserve)
     plan = _place(moves, targets, reserves, shared, left)
 
@@ -122,6 +130,7 @@ def evacuate(
         print(
             f"Moving disk {move.disk.key} ({move.disk.volid}, {naturalsize(move.size, binary=True)}) of VM "
             f"{move.vm.vmid} ({move.vm.name}) on {move.vm.node} from {storage} to {move.target.storage}"
+            + (f" as {disk_format}" if disk_format else "")
         )
     if keep_source:
         print("The source volumes are kept as unused disks of their VM")
@@ -130,7 +139,7 @@ def evacuate(
     if not confirm(force):
         sys.exit(1)
 
-    moved, failed = _move_plan(proxmox, plan, reserves, left, keep_source, dry_run, follow)
+    moved, failed = _move_plan(proxmox, plan, reserves, left, keep_source, disk_format, dry_run, follow)
     # Without --keep-source, a moved disk has no volume left on the source storage
     if moved and not keep_source:
         _check_sources_freed(proxmox, sources, moved, left)
@@ -355,9 +364,10 @@ def _check_vm_privilege(moves, allowed):
         sys.exit(1)
 
 
-def _find_targets(proxmox, name, shared, patterns, nodes, allowed):
+def _find_targets(proxmox, name, shared, patterns, nodes, allowed, disk_format=None):
     """The storages that can hold the disks: of the kind given by shared (local or shared, any if None), available
-    on an online node, one of nodes when given, holding VM disks, and where allowed tells the user can allocate"""
+    on an online node, one of nodes when given, holding VM disks, where allowed tells the user can allocate, and
+    storing disk_format when given"""
     # A disk only goes to a storage of the node of its VM: the storages of the other nodes are not even considered
     candidates = [
         s
@@ -374,12 +384,19 @@ def _find_targets(proxmox, name, shared, patterns, nodes, allowed):
                 logging.warning("No storage match the pattern %s, skipping", pattern)
             selected += matching
         candidates = selected
+    configs = _format_configs(proxmox) if disk_format else {}
     targets = []
     explicit = bool(patterns)
     for storage in {(s.node, s.storage): s for s in candidates}.values():
         reason = _not_a_target(storage, shared)
         if reason is None and not allowed(f"/storage/{storage.storage}", "Datastore.AllocateSpace"):
             reason = "needs the Datastore.AllocateSpace privilege"
+        if (
+            reason is None
+            and disk_format
+            and disk_format not in storage.image_formats(configs.get(storage.storage, {}))
+        ):
+            reason = f"does not store {disk_format} disks"
         if reason is None:
             targets.append(storage)
         elif explicit:
@@ -391,6 +408,15 @@ def _find_targets(proxmox, name, shared, patterns, nodes, allowed):
         logging.warning("No target storage available")
     logging.debug("Target storages: %s", sorted({s.storage for s in targets}))
     return targets
+
+
+def _format_configs(proxmox):
+    """The configuration of the storages, which tells the formats an LVM storage stores, empty when it can't be read"""
+    try:
+        return proxmox.storage_configs
+    except proxmoxer.core.ResourceException as e:
+        logging.warning("Can't read the storage configuration, the LVM storages are taken as storing raw disks: %s", e)
+        return {}
 
 
 def _not_a_target(storage, shared):
@@ -513,7 +539,7 @@ def _target_has_room(proxmox, move, reserves):
     return True
 
 
-def _start_move(move, keep_source, left):
+def _start_move(move, keep_source, disk_format, left):
     """Read the config of the VM again and start the move of the disk, return its UPID, None when it is left.
 
     A backup job may have locked the VM since the plan was made, and the config key may now name another volume:
@@ -537,10 +563,16 @@ def _start_move(move, keep_source, left):
         )
         left["changed"].append(move)
         return None
-    return vm.move_disk(move.disk.key, move.target.storage, delete=not keep_source, digest=config.get("digest"))
+    return vm.move_disk(
+        move.disk.key,
+        move.target.storage,
+        delete=not keep_source,
+        digest=config.get("digest"),
+        disk_format=disk_format,
+    )
 
 
-def _move_plan(proxmox, plan, reserves, left, keep_source, dry_run, follow):
+def _move_plan(proxmox, plan, reserves, left, keep_source, disk_format, dry_run, follow):
     """Move the disks of the plan one after the other, waiting for each move, return the moved ones and the failed
     ones: one failure doesn't stop the others"""
     moved = []
@@ -561,7 +593,7 @@ def _move_plan(proxmox, plan, reserves, left, keep_source, dry_run, follow):
             print("Dry run, skipping move")
             continue
         try:
-            upid = _start_move(move, keep_source, left)
+            upid = _start_move(move, keep_source, disk_format, left)
         except proxmoxer.core.ResourceException as e:
             logging.error("Error moving disk %s of VM %s (%s): %s", move.disk.key, vm.vmid, vm.name, e)
             failed.append(move)

@@ -75,6 +75,7 @@ Added while iterating on the first version:
 | Local storage scope | A local storage is a different storage on each node under one name: `--node` is mandatory, repeatable. On a shared storage, `--node` restricts to the VMs of those nodes |
 | Space accounting | The full size of the disk, `size=` of its VM config, never the space it uses on the storage, which is not reliable to prevent overcommit (a sparse raw file is listed at its used size). The storage listing only for a disk without `size=` (an unused disk) |
 | Reserve | `storage.diskminimum` in the configuration, in bytes, 10 GiB by default, global and per cluster like `node.memoryminimum`. A target keeps it free |
+| Disk format | `--format` (raw, qcow2 or vmdk), passed to `move_disk`. Proxmox moves a disk to a format its target doesn't store in the default format of the target (raw), with a line in the task log only, the task ending OK: with `--format`, only the targets storing it are used (`PVEStorage.image_formats()`: `dir`, `nfs`, `cifs`, `glusterfs` store the 3, an `lvm` storage qcow2 too with `snapshot-as-volume-chain`, the others raw). Without it, a disk keeps its format when its target stores it |
 | Thin targets | `--thin-ignore-reserve` drops the reserve on thin provisioned targets. When `GET /storage` is refused, the reserve is kept everywhere, with a warning |
 | Storage kind | A target is of the same kind (local / shared) as the source; `--ignore-kind` lifts it. A disk of an HA VM moved from a shared to a local storage is logged with a warning |
 | VM status | Every VM, running or stopped: `move_disk` handles both, no `--online` nor `--no-skip-stopped` |
@@ -86,7 +87,8 @@ Added while iterating on the first version:
 
 ```
 pvecontrol storage evacuate STORAGE [TARGET]... [--node NODE]... [--include-unused] [--ignore-kind] [--keep-source]
-    [--filter COLUMN REGEXP]... [--exclude COLUMN REGEXP]... [--dry-run] [--force] [--thin-ignore-reserve] [-f]
+    [--filter COLUMN REGEXP]... [--exclude COLUMN REGEXP]... [--format raw|qcow2|vmdk] [--dry-run] [--force]
+    [--thin-ignore-reserve] [-f]
 ```
 
 `TARGET` is a storage name or a glob pattern. Without one, every storage meeting the target conditions is a candidate.
@@ -96,11 +98,12 @@ pvecontrol storage evacuate STORAGE [TARGET]... [--node NODE]... [--include-unus
 1. **Source**: the `cluster/resources` entries of `STORAGE`. Unknown storage, unknown node, local storage without
    `--node`, local storage missing on a given node, or given node not online: error, exit 1. A shared storage is read
    through 1 online node, a local one through each `--node`.
-2. **Disks**: the `images` of each source entry. The VMs owning a volume there (on the node of the entry for a local
-   storage, on the `--node` nodes or every node for a shared one) are read, in vmid order:
+2. **Disks**: the VMs the storage may hold disks of (on the node of the entry for a local storage, on the `--node`
+   nodes or every node for a shared one) are read, in vmid order; the `images` of each source entry tell the orphan
+   volumes and the VMs of an offline node with volumes there:
    - excluded by `--filter` / `--exclude` (matched on the `vm list` columns, `models.vm.vm_selected()`, shared with
-     `node evacuate`): skipped with an info message;
-   - on a node not online: left (its config can't be read), with a warning;
+     `node evacuate`): skipped, with an info message when it has volumes on the storage;
+   - on a node not online, with volumes on the storage: left (its config can't be read), with a warning;
    - otherwise each disk of its current config on the storage (`PVEVm.disks`: `ide|sata|scsi|virtio N`, `efidisk0`,
      `tpmstate0`, `unusedN`; CD-ROMs other than cloud-init, empty drives and passed through devices excluded) is:
      unused without `--include-unused`: skipped (info); VM locked: left; `tpmstate0` of a running VM: left; VM with
@@ -110,8 +113,9 @@ pvecontrol storage evacuate STORAGE [TARGET]... [--node NODE]... [--include-unus
      base image (`_volume_name()`).
 3. **Targets**: the storages other than the source on an online node, on a `--node` node when given (no warning
    about the others), filtered by the patterns, that are of the source kind (unless `--ignore-kind`), hold `images`,
-   are `available` and have a known size. An explicit target that doesn't qualify is skipped with a warning naming
-   the reason.
+   are `available`, have a known size, hold `Datastore.AllocateSpace` and store the `--format` when given. An
+   explicit target that doesn't qualify is skipped with a warning naming the reason. `VM.Config.Disk` missing on a VM
+   to move a disk of: error, exit 1.
 4. **Placement**: room of a target = free space - reserve (`diskminimum`, or 0 for a thin target with
    `--thin-ignore-reserve`), counted once per storage for a shared one, per (node, storage) for a local one. Greedy,
    disk after disk, templates last (`template` of their config): the target of the node of the VM with the most room
@@ -151,8 +155,8 @@ Not changed: `PVECluster.refresh()` reading the HA status needs `Sys.Audit` on `
 | File | Change |
 |------|--------|
 | `actions/storage.py` | The `evacuate` command and its helpers |
-| `models/vm.py` | `VmDisk`, `parse_size()`, `PVEVm.disks`, `has_snapshots`, `move_disk()`, `vm_selected()` (moved from `actions/node.py`) |
-| `models/storage.py` | `PVEStorage.free`, `has_content()`, `thin_provisioned()` |
+| `models/vm.py` | `VmDisk`, `parse_size()`, `PVEVm.disks`, `has_snapshots`, `move_disk()` (with `disk_format`), `vm_selected()` (moved from `actions/node.py`) |
+| `models/storage.py` | `PVEStorage.free`, `has_content()`, `thin_provisioned()`, `image_formats()` |
 | `models/cluster.py` | `storage_configs` (lazy `GET /storage`), `permissions` (lazy `GET /access/permissions`) and `has_privilege()`, `storage` section passed to the cluster config |
 | `config.py`, `config_default.yaml` | `storage.diskminimum`, global and per cluster |
 | `tests/test_storage_evacuate.py` | Local, shared, full and thin targets, offline node, model tests |
@@ -185,8 +189,21 @@ So templates are moved like the other VMs, last; a final listing of the source r
   on lvmthin: the space of a disk is taken from its config since. The TPM state of a running VM is skipped at plan
   time since.
 
+### `--format`
+
+On pve-devel-r1az2-2, with a throwaway running VM (9995, a 1 GiB raw disk on `pvelvm`), destroyed afterwards:
+
+- `--format qcow2` from `pvelvm` (lvmthin) with `local` and `vgpve` as targets: `vgpve` (`lvm` without
+  `snapshot-as-volume-chain`) skipped with a warning, the disk moved live to `local:9995/vm-9995-disk-0.qcow2`
+  (`fmt=qcow2` in the task log). `local` being below the reserve, with `--thin-ignore-reserve`.
+- `--format qcow2` from `local` to `pvelvm` and `vgpve`: both skipped, no target, exit 1.
+- Without `--format`, from `local` back to `pvelvm`: the qcow2 disk became raw, live.
+- `move_disk` with `format=qcow2` to `vgpve`, through the API: Proxmox logs "format 'qcow2' is not supported by the
+  target storage 'vgpve' - using 'raw' instead" and ends the task OK, hence the target filter.
+
 ## Still to check
 
 - `move_disk` of a cloud-init drive.
 - The `delete` refusal on a VM with snapshots, to confirm the `parent` approximation.
 - `GET /storage` with a token holding only the pvecontrol minimal privileges.
+- `--format qcow2` to an `lvm` storage with `snapshot-as-volume-chain`, and `--format vmdk` of a live disk.

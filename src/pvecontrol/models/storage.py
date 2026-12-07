@@ -13,6 +13,9 @@ THIN_PLUGINS = {"lvmthin", "rbd"}
 SPARSE_PLUGINS = {"zfspool", "zfs"}
 # File storages create sparse image files, unless preallocation is falloc or full
 FILE_PLUGINS = {"dir", "nfs", "cifs", "glusterfs", "btrfs"}
+# The formats of VM disk images each storage plugin stores, raw only for the others. Proxmox moves a disk to a format
+# its target doesn't store in the default format of the target instead, raw
+IMAGE_FORMATS = {plugin: {"raw", "qcow2", "vmdk"} for plugin in ("dir", "nfs", "cifs", "glusterfs")}
 COLUMNS = [
     "storage",
     "nodes",
@@ -122,6 +125,13 @@ class PVEStorage(PVEStorageData):
     @property
     def free(self):
         return max(self.maxdisk - self.disk, 0)
+
+    def image_formats(self, storage_config):
+        """The formats of the VM disk images the storage stores, from its config in /storage: an LVM storage stores
+        qcow2 volume chains with snapshot-as-volume-chain (PVE >= 9.0)"""
+        if self.plugintype == "lvm" and int(storage_config.get("snapshot-as-volume-chain", 0)):
+            return {"raw", "qcow2"}
+        return IMAGE_FORMATS.get(self.plugintype, {"raw"})
 
     def thin_provisioned(self, storage_config):
         """Tell whether the volumes of the storage take the space they hold only, from its config in /storage"""
