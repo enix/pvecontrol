@@ -119,6 +119,8 @@ class StorageEvacuateTestcase(PVEControlTestcase):
             contents.update(shared)
 
     storage_configs = STORAGE_CONFIGS
+    # /access/permissions, None when it can't be read
+    permissions = {"/": {"VM.Config.Disk": 1, "Datastore.AllocateSpace": 1}}
     # The (node, storage) pairs whose content can't be read
     unavailable = ()
     # The digest passed to each move_disk call of the last run, by vmid
@@ -132,6 +134,10 @@ class StorageEvacuateTestcase(PVEControlTestcase):
             rsps.get("https://host:8006/api2/json/storage", status=403, json={"data": None})
         else:
             self.responses_get("/api2/json/storage", data=self.storage_configs)
+        if self.permissions is None:
+            rsps.get("https://host:8006/api2/json/access/permissions", status=500, json={"data": None})
+        else:
+            self.responses_get("/api2/json/access/permissions", data=self.permissions)
         online = {n["status"]["name"] for n in self.nodes if n["status"]["online"]}
         for resource in self.storage_resources:
             if (resource["node"], resource["storage"]) in self.unavailable:
@@ -531,6 +537,61 @@ class DiskSelectionTestcase(StorageEvacuateTestcase):
         assert self._logged(
             "not fully evacuated, TPM state(s) of running VM(s), which need the VM stopped: 102/tpmstate0"
         )
+
+
+class PrivilegesTestcase(StorageEvacuateTestcase):
+    """What the user may see and do"""
+
+    def test_disks_missing_from_the_content(self):
+        # Proxmox drops from the content the volumes of the VMs the user lacks VM.Config.Disk on: the disks come from
+        # the configs of the VMs
+        for contents in self.storages_contents.values():
+            contents["ceph"] = []
+        result, calls = self._evacuate(["ceph"])
+        assert result.exit_code == 0, result.output
+        assert calls == [(101, "scsi0", "nfs", True), (102, "virtio0", "nfs", True)]
+
+    def test_vm_privilege(self):
+        # VM.Config.Disk on VM 101 only, from a pool for instance
+        self.permissions = {"/": {"Datastore.AllocateSpace": 1}, "/vms/101": {"VM.Config.Disk": 1}}
+        result, calls = self._evacuate(["ceph"])
+        assert result.exit_code == 1
+        assert calls == []
+        assert self._logged("The VM.Config.Disk privilege is needed to move the disks of VM(s) 102")
+        result, calls = self._evacuate(["ceph", "--exclude", "vmid", "^102$"])
+        assert result.exit_code == 0, result.output
+        assert calls == [(101, "scsi0", "nfs", True)]
+
+    def test_target_privilege(self):
+        self.permissions = {"/": {"VM.Config.Disk": 1}, "/storage/nfs2": {"Datastore.AllocateSpace": 1}}
+        result, calls = self._evacuate(["ceph", "nfs*"])
+        assert result.exit_code == 0, result.output
+        assert {storage for _, _, storage, _ in calls} == {"nfs2"}
+        assert self._logged("Target storage nfs on node pve-devel-1 needs the Datastore.AllocateSpace privilege")
+
+    def test_privileges_unreadable(self):
+        self.permissions = None
+        result, calls = self._evacuate(["ceph"])
+        assert result.exit_code == 0, result.output
+        assert len(calls) == 2
+        assert self._logged("Can't read the privileges of the user, they are not checked")
+
+    def test_has_privilege(self):
+        # pylint: disable-next=protected-access
+        self.cluster._permissions = {
+            "/": {"Sys.Audit": 1, "VM.Audit": 0},
+            "/vms": {"VM.Config.Disk": 1},
+            "/vms/100": {"VM.Audit": 1},
+        }
+        assert self.cluster.has_privilege("/vms/101", "VM.Config.Disk")
+        assert self.cluster.has_privilege("/storage/ceph", "Sys.Audit")
+        # Listed, /vms/100 holds its own privileges
+        assert not self.cluster.has_privilege("/vms/100", "VM.Config.Disk")
+        assert self.cluster.has_privilege("/vms/100", "VM.Audit")
+        # Not propagated from /
+        assert self.cluster.has_privilege("/", "VM.Audit")
+        assert not self.cluster.has_privilege("/vms/101", "VM.Audit")
+        assert not self.cluster.has_privilege("/storage/ceph", "Datastore.AllocateSpace")
 
 
 class SharedStorageChangesTestcase(StorageEvacuateTestcase):
