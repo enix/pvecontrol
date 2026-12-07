@@ -341,6 +341,19 @@ def _log_unreferenced(source, volumes, referenced, nodes, proxmox):
     logging.debug("Volumes of storage %s read on node %s: %s", source.storage, source.node, list(volumes))
 
 
+def _matching(storages, name, patterns):
+    """The storages matching one of the target patterns, the source storage name excluded"""
+    selected = []
+    for pattern in set(patterns):
+        matching = [s for s in storages if fnmatch.fnmatchcase(s.storage, pattern)]
+        if fnmatch.fnmatchcase(name, pattern):
+            logging.warning("Target storage %s is the source storage, skipping", name)
+        elif not matching:
+            logging.warning("No storage match the pattern %s, skipping", pattern)
+        selected += matching
+    return selected
+
+
 def _privilege_check(proxmox):
     """A function telling whether the user or token holds a privilege on a path. It allows everything when the
     privileges can't be read: Proxmox then refuses what is not allowed"""
@@ -375,15 +388,7 @@ def _find_targets(proxmox, name, shared, patterns, nodes, allowed, disk_format=N
         if s.storage != name and proxmox.is_node_online(s.node) and (not nodes or s.node in nodes)
     ]
     if patterns:
-        selected = []
-        for pattern in set(patterns):
-            matching = [s for s in candidates if fnmatch.fnmatchcase(s.storage, pattern)]
-            if fnmatch.fnmatchcase(name, pattern):
-                logging.warning("Target storage %s is the source storage, skipping", name)
-            elif not matching:
-                logging.warning("No storage match the pattern %s, skipping", pattern)
-            selected += matching
-        candidates = selected
+        candidates = _matching(candidates, name, patterns)
     formats = _target_formats(proxmox, candidates) if disk_format else {}
     targets = []
     explicit = bool(patterns)
