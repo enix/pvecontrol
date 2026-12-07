@@ -8,3 +8,6 @@ node:
 
 vm:
   max_last_backup: 1500
+
+storage:
+  diskminimum: 10737418240

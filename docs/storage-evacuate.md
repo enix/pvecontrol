@@ -1,0 +1,159 @@
+# Storage evacuation: specification and implementation
+
+Written on 2026-12-07, alongside the `feat/storage-evacuate` branch.
+
+## Context
+
+Goal: a `storage evacuate` command, the counterpart of `node evacuate` for a storage: move, live, every disk of the
+VMs held by a storage, for instance before decommissioning or rebuilding it. Requested features:
+
+- check that the destination storage has enough free space;
+- one or several destinations given by hand;
+- check that the destination is of the same kind as the source (local, shared);
+- an option, off by default, to move the stale or orphan contents too;
+- `--filter` / `--exclude` options, as in `node evacuate`.
+
+Added while iterating on the first version:
+
+- the free space reserve is a configuration option, like the memory reserve of a node (`--max-usage` dropped);
+- an option to move a disk from a local storage to a shared one, and the other way around;
+- `--force`, to skip the confirmation like the other commands;
+- an option to ignore the reserve on thin provisioned destinations.
+
+## What Proxmox exposes
+
+### Moving a disk
+
+- **`POST /nodes/{node}/qemu/{vmid}/move_disk`** (`qm disk move`), parameters `disk` (a config key: `scsi0`,
+  `efidisk0`, `tpmstate0`, `unused0`...), `storage`, `delete` (0 by default), plus `format`, `bwlimit`, `digest`
+  (unused here). Returns the UPID of a `qmmove` task.
+  - VM running: drive mirror, live. VM stopped: plain copy.
+  - Without `delete`, the source volume stays in the config as `unusedN`: the storage is not emptied.
+  - Refused for a locked VM, for a CD-ROM (a cloud-init drive is not handled as one), for a target equal to the source
+    with the same format, and with `delete` for a volume a snapshot uses ("you can't move a disk with snapshots and
+    delete the source").
+  - The VM is locked during the move: moving 2 disks of a VM at once is not reliable.
+  - Without `format`, the format of the source is kept when the target supports it, the default format of the target
+    is used otherwise (qcow2 to lvmthin becomes raw).
+- Only a disk of a VM config can be moved. A volume no VM config references has no move API: the
+  `POST /nodes/{node}/storage/{storage}/content/{volume}` copy endpoint is marked experimental.
+
+### Reading the storages
+
+- `GET /cluster/resources`, `type == storage`: 1 entry per (node, storage) pair, with `shared`, `content`, `plugintype`,
+  `status`, `disk` / `maxdisk`. A shared storage has 1 entry per node it is enabled on, with the same usage. Already
+  read by `PVECluster` (`PVEStorage`); `s3` storages have their sizes zeroed.
+- `GET /nodes/{node}/storage/{storage}/content?content=images`: the volumes, with `volid`, `vmid`, `size`
+  (provisioned), `used`. A linked clone volume is listed `local:9000/base-9000-disk-0.qcow2/100/vm-100-disk-0.qcow2`
+  on a directory storage, the config names it the same way, an LVM storage lists `local-lvm:vm-100-disk-0`.
+- `GET /nodes/{node}/qemu/{vmid}/config`: the disks of the VM. A VM with snapshots has a `parent` key.
+- `GET /storage`: the datacenter storage configuration, needs `Datastore.Audit` on the storages. Holds `sparse`
+  (zfspool) and `preallocation` (file storages), not in `cluster/resources`.
+
+### Thin provisioning
+
+| Plugin | Thin provisioned |
+|--------|------------------|
+| `lvmthin`, `rbd` | always |
+| `zfspool`, `zfs` | with `sparse` |
+| `dir`, `nfs`, `cifs`, `glusterfs`, `btrfs` | unless `preallocation` is `falloc` or `full` (`metadata` by default) |
+| `lvm`, `iscsi`, others | never |
+
+## Decisions
+
+| Question | Decision |
+|----------|----------|
+| Stale / orphan contents | `--include-unused` moves the `unusedN` disks, off by default. The volumes no VM config references are only reported with a warning, never moved, and don't fail the command |
+| Source volume | Deleted once copied (`delete=1`); `--keep-source` keeps it as `unusedN` |
+| Local storage scope | A local storage is a different storage on each node under one name: `--node` is mandatory, repeatable. On a shared storage, `--node` restricts to the VMs of those nodes |
+| Space accounting | The provisioned size of the disk (storage listing, else `size=` of the config), never the used size |
+| Reserve | `storage.diskminimum` in the configuration, in bytes, 10 GiB by default, global and per cluster like `node.memoryminimum`. A target keeps it free |
+| Thin targets | `--thin-ignore-reserve` drops the reserve on thin provisioned targets. When `GET /storage` is refused, the reserve is kept everywhere, with a warning |
+| Storage kind | A target is of the same kind (local / shared) as the source; `--ignore-kind` lifts it. A disk of an HA VM moved from a shared to a local storage is logged with a warning |
+| VM status | Every VM, running or stopped: `move_disk` handles both, no `--online` nor `--no-skip-stopped` |
+| Waiting | Every move is waited for before the next one, the VM being locked during a move: `--follow` only, no `--wait` |
+| Snapshots | A VM with snapshots (`parent` in its config) is skipped without `--keep-source`, Proxmox refusing to delete the source of a disk a snapshot uses. Conservative: a disk added after the last snapshot is skipped too |
+| Confirmation | Always asked after the plan, unless `--force`; `--dry-run` moves nothing |
+
+## Command
+
+```
+pvecontrol storage evacuate STORAGE [TARGET]... [--node NODE]... [--include-unused] [--ignore-kind] [--keep-source]
+    [--filter COLUMN REGEXP]... [--exclude COLUMN REGEXP]... [--dry-run] [--force] [--thin-ignore-reserve] [-f]
+```
+
+`TARGET` is a storage name or a glob pattern. Without one, every storage meeting the target conditions is a candidate.
+
+## Behavior
+
+1. **Source**: the `cluster/resources` entries of `STORAGE`. Unknown storage, unknown node, local storage without
+   `--node`, local storage missing on a given node, or given node not online: error, exit 1. A shared storage is read
+   through 1 online node, a local one through each `--node`.
+2. **Disks**: the `images` of each source entry. The VMs owning a volume there (on the node of the entry for a local
+   storage, on the `--node` nodes or every node for a shared one) are read, in vmid order:
+   - excluded by `--filter` / `--exclude` (matched on the `vm list` columns, `models.vm.vm_selected()`, shared with
+     `node evacuate`): skipped with an info message;
+   - on a node not online: left (its config can't be read), with a warning;
+   - otherwise each disk of its current config on the storage (`PVEVm.disks`: `ide|sata|scsi|virtio N`, `efidisk0`,
+     `tpmstate0`, `unusedN`; CD-ROMs other than cloud-init, empty drives and passed through devices excluded) is:
+     unused without `--include-unused`: skipped (info); VM locked: left; VM with snapshots without `--keep-source`:
+     left; else to move.
+   - The volumes matched by no disk are reported: no VM, a VM of another node (local storage), or not in the current
+     config (snapshot or suspend state, lost volume). Volumes and disks are matched on their name without storage nor
+     base image (`_volume_name()`).
+3. **Targets**: the storages other than the source on an online node, on a `--node` node when given (no warning
+   about the others), filtered by the patterns, that are of the source kind (unless `--ignore-kind`), hold `images`,
+   are `available` and have a known size. An explicit target that doesn't qualify is skipped with a warning naming
+   the reason.
+4. **Placement**: room of a target = free space - reserve (`diskminimum`, or 0 for a thin target with
+   `--thin-ignore-reserve`), counted once per storage for a shared one, per (node, storage) for a local one. Greedy,
+   disk after disk, templates last (`template` of their config): the target of the node of the VM with the most room
+   that fits the disk, ties broken by name. A disk of unknown size or that fits nowhere is left.
+5. **Execution**: the plan is printed, confirmation asked (unless `--force`). One move at a time: node of the VM not
+   online anymore: left; lock read again from the node (`PVEVm.current_lock()`): left if locked; `move_disk`; the
+   task waited for (`print_task(..., wait=True)`), the cluster read again after the wait. A refused or failed move is
+   logged, the next disk goes on. Without `--keep-source`, the source storage is then listed again: a moved disk
+   whose source volume is still there is left.
+6. **Exit code**: 1 when a disk to move is left (no target, locked, snapshots, node not online, source volume still
+   there) or a move failed; 0 otherwise, including when there is nothing to move, even without target.
+
+## Implementation
+
+| File | Change |
+|------|--------|
+| `actions/storage.py` | The `evacuate` command and its helpers |
+| `models/vm.py` | `VmDisk`, `parse_size()`, `PVEVm.disks`, `has_snapshots`, `move_disk()`, `vm_selected()` (moved from `actions/node.py`) |
+| `models/storage.py` | `PVEStorage.free`, `has_content()`, `thin_provisioned()` |
+| `models/cluster.py` | `storage_configs` (lazy `GET /storage`), `storage` section passed to the cluster config |
+| `config.py`, `config_default.yaml` | `storage.diskminimum`, global and per cluster |
+| `tests/test_storage_evacuate.py` | Local, shared, full and thin targets, offline node, model tests |
+| `tests/testcase.py` | `fake_current_lock()` shared with `test_node_evacuate.py`, `diskminimum` in the test config |
+| `README.md`, `AGENTS.md` | `storage evacuate` section, `diskminimum` option |
+
+## Tested on enix-devel-1
+
+With throwaway VMs on `pve-devel-r1az2-2` (PVE 9), through `storage evacuate` itself, then destroyed:
+
+| Case | Result |
+|------|--------|
+| Template without clone, `local` (dir, qcow2) to `pvelvm` (lvmthin) | Moved, source deleted, the base image becomes `pvelvm:base-9990-disk-0` |
+| Template with a linked clone, `pvelvm` (lvmthin) to `local` | Moved, base image deleted: the clone, a thin snapshot, stays valid |
+| Template with a qcow2 linked clone on `local`, template alone to `pvelvm` | Copied, "base volume ... is still in use by linked clones", the base image stays on `local`, no more in any config, yet **TASK OK** |
+| Same, template and clone together | The clone goes first (templates last), its move frees the base image, the template move deletes it: `local` emptied |
+
+So templates are moved like the other VMs, last; a final listing of the source reports the volumes left behind a
+`TASK OK`. Also seen:
+
+- `cluster/resources` lags a few seconds behind a new template (`template` 0, empty name): the order is taken from the
+  VM config.
+- The linked clone volume `local:9992/base-9992-disk-0.qcow2/9993/vm-9993-disk-0.qcow2` is matched with its config.
+- A `dir` storage is detected as thin provisioned (`--thin-ignore-reserve`). A qcow2 disk moved to lvmthin becomes
+  raw, and stays raw when moved back to a `dir` storage.
+- With `--node`, a target storage of another node is no more warned about.
+
+## Still to check
+
+- `move_disk` of a `tpmstate0` while the VM runs: an API refusal is expected to be logged as a failed move.
+- `move_disk` of a cloud-init drive.
+- The `delete` refusal on a VM with snapshots, to confirm the `parent` approximation.
+- `GET /storage` with a token holding only the pvecontrol minimal privileges.

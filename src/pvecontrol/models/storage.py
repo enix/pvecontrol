@@ -7,6 +7,12 @@ from pvecontrol.models import api_kwargs, format_fields
 from pvecontrol.models.volume import PVEVolume
 
 STORAGE_SHARED_ENUM = ["local", "shared"]
+# Storage plugins that always allocate the space of a volume as it is written
+THIN_PLUGINS = {"lvmthin", "rbd"}
+# ZFS allocates a volume as it is written with the sparse option only
+SPARSE_PLUGINS = {"zfspool", "zfs"}
+# File storages create sparse image files, unless preallocation is falloc or full
+FILE_PLUGINS = {"dir", "nfs", "cifs", "glusterfs", "btrfs"}
 COLUMNS = [
     "storage",
     "nodes",
@@ -112,6 +118,23 @@ class PVEStorage(PVEStorageData):
             rows.append(row)
 
         return rows
+
+    @property
+    def free(self):
+        return max(self.maxdisk - self.disk, 0)
+
+    def thin_provisioned(self, storage_config):
+        """Tell whether the volumes of the storage take the space they hold only, from its config in /storage"""
+        if self.plugintype in THIN_PLUGINS:
+            return True
+        if self.plugintype in SPARSE_PLUGINS:
+            return bool(int(storage_config.get("sparse", 0)))
+        if self.plugintype in FILE_PLUGINS:
+            return storage_config.get("preallocation", "metadata") not in ("falloc", "full")
+        return False
+
+    def has_content(self, content_type):
+        return content_type in self.content.split(",")
 
     @property
     def percentage(self):

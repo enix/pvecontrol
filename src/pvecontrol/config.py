@@ -40,10 +40,17 @@ configtemplate = {
                 },
                 default={},
             ),
+            "storage": confuse.Optional(
+                {
+                    "diskminimum": confuse.Optional(int, None),
+                },
+                default={},
+            ),
         }
     ),
     "node": {"cpufactor": float, "memoryminimum": int},
     "vm": {"max_last_backup": int},
+    "storage": {"diskminimum": int},
 }
 
 
@@ -92,5 +99,8 @@ def set_config(cluster_name):
 
     for k, v in validconfig.vm.items():
         clusterconfig.vm[k] = clusterconfig.vm[k] if clusterconfig.vm.get(k) is not None else v
+
+    for k, v in validconfig.storage.items():
+        clusterconfig.storage[k] = clusterconfig.storage[k] if clusterconfig.storage.get(k) is not None else v
 
     return clusterconfig
