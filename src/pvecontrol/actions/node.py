@@ -13,8 +13,8 @@ from pvecontrol.actions.ha import (
     wait_drained,
 )
 from pvecontrol.models.node import NodeHaState, NodeStatus
-from pvecontrol.models.vm import VmStatus, COLUMNS as VM_COLUMNS
-from pvecontrol.utils import as_row, confirm, format_row, match_filters, print_task
+from pvecontrol.models.vm import VmStatus, vm_selected, COLUMNS as VM_COLUMNS
+from pvecontrol.utils import confirm, print_task
 from pvecontrol.cli import ResourceGroup, filter_option, migration_related_command
 from pvecontrol.models.node import COLUMNS
 from pvecontrol.models.cluster import PVECluster
@@ -255,7 +255,7 @@ def _select_vms(srcnode, filters, excludes, no_skip_stopped, online, ha_maintena
             logging.debug("VM %i is not running, skipping", vm.vmid)
             continue
         # An excluded VM is left on purpose: it doesn't need --online
-        if not _vm_selected(vm, filters, excludes):
+        if not vm_selected(vm, filters, excludes):
             logging.info("VM %s (%s) is excluded by --filter / --exclude, skipping", vm.vmid, vm.name)
             continue
         # PVE refuses to migrate a locked VM (backup, snapshot...)
@@ -304,12 +304,6 @@ def _place(proxmox, vms, targets):
             logging.warning("No target found for VM %s (%s), skipping", vm.vmid, vm.name)
             unplaced.append(vm)
     return plan, unplaced
-
-
-def _vm_selected(vm, filters, excludes):
-    """Tell whether a VM matches every --filter and no --exclude, on the values vm list displays"""
-    row = format_row(as_row(vm, VM_COLUMNS))
-    return match_filters(row, filters) and not any(match_filters(row, [exclude]) for exclude in excludes)
 
 
 def _vmids(vms):

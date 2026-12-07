@@ -4,6 +4,7 @@ from enum import Enum
 from typing import Optional
 
 from pvecontrol.models import api_kwargs
+from pvecontrol.utils import as_row, format_row, match_filters
 
 COLUMNS = ["vmid", "name", "status", "ha_state", "lock", "node", "cpus", "maxmem", "maxdisk", "tags"]
 
@@ -154,3 +155,9 @@ class PVEVm(PVEVmData):
     def get_last_backup(self, proxmox):
         backups = sorted(self.get_backups(proxmox), key=lambda x: x.ctime)
         return backups[-1] if len(backups) > 0 else None
+
+
+def vm_selected(vm, filters, excludes):
+    """Tell whether a VM matches every filter and no exclude, on the values vm list displays"""
+    row = format_row(as_row(vm, COLUMNS))
+    return match_filters(row, filters) and not any(match_filters(row, [exclude]) for exclude in excludes)

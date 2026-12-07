@@ -14,20 +14,10 @@ from pvecontrol.models.node import NodeStatus
 from pvecontrol.models.task import PVETask
 from pvecontrol.models.vm import PVEVm
 from tests.fixtures.api import fake_ha_manager_status, fake_vm
-from tests.testcase import PVEControlTestcase
+from tests.testcase import PVEControlTestcase, fake_current_lock
 
 MAINTENANCE_URL = re.compile(r"https://host:8006/api2/json/nodes/[^/]+/maintenance")
 UPID = "UPID:pve-devel-1:00001234:00005678:6AE38CD2:qmigrate:100:root@pam:"
-
-
-def fake_current_lock(locks=None):
-    """PVEVm.current_lock() reading the lock of each VM from locks, by vmid"""
-
-    def current_lock(vm):
-        vm.lock = (locks or {}).get(vm.vmid, "")
-        return vm.lock
-
-    return current_lock
 
 
 def fake_migrate(errors=None):
