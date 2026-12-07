@@ -128,7 +128,7 @@ def evacuate(
     if not confirm(force):
         sys.exit(1)
 
-    moved, failed = _move_plan(proxmox, plan, left, keep_source, dry_run, follow)
+    moved, failed = _move_plan(proxmox, plan, reserves, left, keep_source, dry_run, follow)
     # Without --keep-source, a moved disk has no volume left on the source storage
     if moved and not keep_source:
         _check_sources_freed(proxmox, sources, moved, left)
@@ -150,10 +150,11 @@ def _source_storages(proxmox, name, nodes):
             logging.error("Node %s does not exist", node)
             sys.exit(1)
     if shared:
-        # Every node reads the same content, through any online one
-        online = [s for s in entries if proxmox.is_node_online(s.node)]
+        # Every node reads the same content, through any online one where it is available: a failed NFS mount
+        # leaves it unavailable on its node only
+        online = [s for s in entries if proxmox.is_node_online(s.node) and s.status == "available"]
         if not online:
-            logging.error("Storage %s is on no online node", name)
+            logging.error("Storage %s is available on no online node", name)
             sys.exit(1)
         return online[:1], shared
     if not nodes:
@@ -184,7 +185,7 @@ def _images(proxmox, source, fatal=True):
         content = proxmox.api.nodes(source.node).storage(source.storage).content.get(content="images")
     except proxmoxer.core.ResourceException as e:
         logging.log(
-            logging.ERROR if fatal else logging.WARNING,
+            logging.ERROR,
             "Can't list the disks of storage %s on node %s: %s",
             source.storage,
             source.node,
@@ -203,19 +204,19 @@ def _check_sources_freed(proxmox, sources, moved, left):
     uses for instance: the disk is moved but the storage is not emptied.
     """
     for source in sources:
-        if not proxmox.is_node_online(source.node):
-            logging.warning(
-                "Node %s is not online, can't check what is left on storage %s", source.node, source.storage
-            )
-            continue
-        volumes = _images(proxmox, source, fatal=False)
+        # A local storage holds the disks of the VMs of its node only
+        checked = [m for m in moved if source.shared == StorageShared.SHARED or m.vm.node == source.node]
+        volumes = None
+        if proxmox.is_node_online(source.node):
+            volumes = _images(proxmox, source, fatal=False)
+        else:
+            logging.error("Node %s is not online, can't check what is left on storage %s", source.node, source.storage)
         if volumes is None:
+            # The source volumes may be there: the storage is not known to be evacuated
+            left["unverified"] += checked
             continue
         names = {_volume_name(volume.volid) for volume in volumes}
-        for move in moved:
-            # A local storage holds the disks of the VMs of its node only
-            if source.shared != StorageShared.SHARED and move.vm.node != source.node:
-                continue
+        for move in checked:
             if _volume_name(move.disk.volid) in names:
                 logging.error(
                     "Volume %s of disk %s of VM %s is still on storage %s after its move, "
@@ -380,7 +381,13 @@ def _reserves(proxmox, targets, thin_ignore_reserve):
         logging.warning("Can't read the storage configuration, the reserve is kept on every target: %s", e)
         return reserves
     for storage in targets:
-        if storage.thin_provisioned(configs.get(storage.storage, {})):
+        config = configs.get(storage.storage)
+        if config is None:
+            # Not knowing its preallocation, a file storage can't be told thin provisioned
+            if reserves[storage.storage]:
+                logging.warning("Storage %s is not in the storage configuration, its reserve is kept", storage.storage)
+            continue
+        if storage.thin_provisioned(config):
             if reserves[storage.storage]:
                 logging.info("Storage %s is thin provisioned, its reserve is ignored", storage.storage)
             reserves[storage.storage] = 0
@@ -432,7 +439,65 @@ def _place(moves, targets, reserves, shared, left):
     return plan
 
 
-def _move_plan(proxmox, plan, left, keep_source, dry_run, follow):
+def _target_has_room(proxmox, move, reserves):
+    """Tell whether the target of a move still has room for its disk, from the storage usage read last.
+
+    The plan is made once, the moves can take hours: the earlier moves, other storages on the same file system or
+    other workloads use the space meanwhile.
+    """
+    storage = next(
+        (s for s in proxmox.storages if (s.node, s.storage) == (move.target.node, move.target.storage)), None
+    )
+    if storage is None or storage.status != "available":
+        logging.warning(
+            "Target storage %s is not available anymore on node %s, skipping disk %s of VM %s",
+            move.target.storage,
+            move.target.node,
+            move.disk.key,
+            move.vm.vmid,
+        )
+        return False
+    if storage.free - reserves[storage.storage] < move.size:
+        logging.warning(
+            "Target storage %s has %s free now, not enough for disk %s of VM %s (%s) and its reserve, skipping",
+            storage.storage,
+            naturalsize(storage.free, binary=True),
+            move.disk.key,
+            move.vm.vmid,
+            naturalsize(move.size, binary=True),
+        )
+        return False
+    return True
+
+
+def _start_move(move, keep_source, left):
+    """Read the config of the VM again and start the move of the disk, return its UPID, None when it is left.
+
+    A backup job may have locked the VM since the plan was made, and the config key may now name another volume:
+    the move is checked against the volume of the plan, and refused by Proxmox if the config changes meanwhile.
+    """
+    vm = move.vm
+    config = vm.read_config()
+    if vm.lock:
+        logging.warning("VM %s (%s) is now locked (%s), skipping disk %s", vm.vmid, vm.name, vm.lock, move.disk.key)
+        left["locked"].append(move)
+        return None
+    volid = next((disk.volid for disk in vm.disks if disk.key == move.disk.key), None)
+    if volid != move.disk.volid:
+        logging.warning(
+            "Disk %s of VM %s (%s) is %s now, not %s anymore, skipping",
+            move.disk.key,
+            vm.vmid,
+            vm.name,
+            volid or "gone",
+            move.disk.volid,
+        )
+        left["changed"].append(move)
+        return None
+    return vm.move_disk(move.disk.key, move.target.storage, delete=not keep_source, digest=config.get("digest"))
+
+
+def _move_plan(proxmox, plan, reserves, left, keep_source, dry_run, follow):
     """Move the disks of the plan one after the other, waiting for each move, return the moved ones and the failed
     ones: one failure doesn't stop the others"""
     moved = []
@@ -445,22 +510,20 @@ def _move_plan(proxmox, plan, left, keep_source, dry_run, follow):
             logging.error("Node %s is not online anymore, skipping disk %s of VM %s", vm.node, move.disk.key, vm.vmid)
             left["offline"].append(str(move))
             continue
+        if not dry_run and not _target_has_room(proxmox, move, reserves):
+            left["unplaced"].append(move)
+            continue
         print(f"Move disk {move.disk.key} of VM {vm.vmid} ({vm.name}) to {move.target.storage}")
         if dry_run:
             print("Dry run, skipping move")
             continue
         try:
-            # A backup job may have locked the VM since the plan was made
-            if vm.current_lock():
-                logging.warning(
-                    "VM %s (%s) is now locked (%s), skipping disk %s", vm.vmid, vm.name, vm.lock, move.disk.key
-                )
-                left["locked"].append(move)
-                continue
-            upid = vm.move_disk(move.disk.key, move.target.storage, delete=not keep_source)
+            upid = _start_move(move, keep_source, left)
         except proxmoxer.core.ResourceException as e:
             logging.error("Error moving disk %s of VM %s (%s): %s", move.disk.key, vm.vmid, vm.name, e)
             failed.append(move)
+            continue
+        if upid is None:
             continue
         logging.debug("Move UPID: %s", upid)
         proxmox.refresh()
@@ -468,7 +531,13 @@ def _move_plan(proxmox, plan, left, keep_source, dry_run, follow):
         task = print_task(proxmox, upid, follow, wait=True)
         # The node of the next disk may have gone offline during the move: read its status again before calling it
         proxmox.refresh()
-        if task.failed():
+        if task.vanished():
+            # Its status is gone from the node: the VM may still be locked, the move may have failed
+            logging.error(
+                "The result of the move of disk %s of VM %s is unknown, task %s vanished", move.disk.key, vm.vmid, upid
+            )
+            failed.append(move)
+        elif task.failed():
             failed.append(move)
         else:
             moved.append(move)
@@ -482,7 +551,9 @@ def _disk_ids(moves):
 _LEFT_REASONS = {
     "unplaced": "no target storage for disk(s)",
     "source_kept": "source volume(s) of moved disk(s) still there",
+    "unverified": "source volume(s) of moved disk(s) not checked",
     "locked": "disk(s) of locked VM(s)",
+    "changed": "disk(s) changed in their VM config since the plan",
     "snapshots": "disk(s) of VM(s) with snapshots, which need --keep-source",
     "offline": "disk(s) of VM(s) on a node not online",
 }

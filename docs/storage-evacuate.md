@@ -117,6 +117,24 @@ pvecontrol storage evacuate STORAGE [TARGET]... [--node NODE]... [--include-unus
 6. **Exit code**: 1 when a disk to move is left (no target, locked, snapshots, node not online, source volume still
    there) or a move failed; 0 otherwise, including when there is nothing to move, even without target.
 
+## Review of the pull request
+
+Fixed after the Copilot review of PR #127:
+
+- `VM.Config.Disk` (needed by `move_disk`, with `Datastore.AllocateSpace` on the target) added to the role of the
+  README.
+- A cloud-init drive is told from an ISO image by the `vm-<vmid>-cloudinit` pattern Proxmox uses, not by a substring.
+- A target missing from `GET /storage` keeps its reserve with `--thin-ignore-reserve`.
+- A shared source is read through a node where it is `available`, not only online.
+- A move whose task vanished counts as failed.
+- Right before each move, the config of the VM is read again (`PVEVm.read_config()`, which gives the lock too): the
+  disk must still name the volume of the plan, and its `digest` is passed to `move_disk`.
+- Right before each move, the target must still have room for the disk and its reserve, from the usage read after
+  the previous move: this also covers 2 storages on the same file system, which pvecontrol can't tell apart.
+- A source storage that can't be listed again at the end makes the command exit 1.
+
+Not changed: `PVECluster.refresh()` reading the HA status needs `Sys.Audit` on `/`, the minimal pvecontrol privilege.
+
 ## Implementation
 
 | File | Change |

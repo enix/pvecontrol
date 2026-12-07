@@ -11,6 +11,8 @@ COLUMNS = ["vmid", "name", "status", "ha_state", "lock", "node", "cpus", "maxmem
 
 # The config keys of the volumes of a VM: disks, EFI vars, TPM state and the unused disks
 DISK_KEY = re.compile(r"(ide|sata|scsi|virtio)\d+|efidisk0|tpmstate0|unused\d+")
+# A cloud-init drive Proxmox generates, as PVE::QemuServer::drive_is_cdrom() tells it from an ISO image
+CLOUDINIT_VOLUME = re.compile(r"vm-\d+-cloudinit")
 SIZE_UNITS = {"K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
 
 
@@ -117,7 +119,7 @@ class PVEVm(PVEVmData):
             # "none" (an empty drive), "cdrom" (the host drive) and /dev paths are not volumes of a storage
             if ":" not in volid:
                 continue
-            if "media=cdrom" in options and "cloudinit" not in volid:
+            if "media=cdrom" in options and not CLOUDINIT_VOLUME.search(volid):
                 continue
             size = next((option.split("=", 1)[1] for option in options if option.startswith("size=")), None)
             disks.append(VmDisk(key, volid, parse_size(size)))
@@ -175,12 +177,25 @@ class PVEVm(PVEVmData):
         upid = self._api.nodes(self.node).qemu(self.vmid).migrate.post(**options)
         return upid
 
-    def move_disk(self, disk, storage, delete=True):
+    def read_config(self):
+        """Read the config of the VM from its node now, and its lock with it.
+
+        The config is cached on first use: it may have changed since, a disk moved or a lock set by a backup job.
+        """
+        self._config = self._api.nodes(self.node).qemu(self.vmid).config.get()
+        self.lock = self._config.get("lock", "")
+        return self._config
+
+    def move_disk(self, disk, storage, delete=True, digest=None):
         """Move a disk of the VM to another storage, live when the VM runs, return the UPID of the move task.
 
-        With delete, the source volume is removed once copied, else Proxmox keeps it as an unused disk.
+        With delete, the source volume is removed once copied, else Proxmox keeps it as an unused disk. With the digest
+        of the config read, Proxmox refuses the move if the config changed since.
         """
-        return self._api.nodes(self.node).qemu(self.vmid).move_disk.post(disk=disk, storage=storage, delete=int(delete))
+        options = {"disk": disk, "storage": storage, "delete": int(delete)}
+        if digest:
+            options["digest"] = digest
+        return self._api.nodes(self.node).qemu(self.vmid).move_disk.post(**options)
 
     def current_lock(self):
         """Read the lock of the VM from its node now, "" when it is not locked.
