@@ -12,6 +12,7 @@ Here are a few examples of things you can do with `pvecontrol`:
 
 - List all VMs across all hypervisors, along with their state and size; list nodes, storages, tasks, users, groups and ACLs the same way;
 - Evacuate (=drain) a hypervisor, i.e. migrate all VMs that are running on that hypervisor, automatically picking nodes with enough capacity to host these VMs.
+- Evacuate a storage, i.e. move the disks of the VMs it holds, live, to other storages with enough free space.
 - Run sanity checks on a cluster. Sanity checks are sets of tests designed to verify the integrity of the cluster.
 - Generate a Markdown report of a whole cluster, sanity checks included.
 
@@ -169,9 +170,11 @@ There are currently two parameters: `cpufactor` and `memoryminimum`.
 
 The CPU and memory allocated on a node are the sums of the vCPUs and memory of its **running** VMs.
 
+A `storage:` section holds the storage policies. There is currently one parameter: `diskminimum`, the amount of space that should always stay free on a storage, in bytes. When moving disks to a storage (`storage evacuate`), `pvecontrol` makes sure that this amount of space remains free on it, unless `--thin-ignore-reserve` is given and the storage is thin provisioned. The default is `10737418240` (10 GiB).
+
 A `vm:` section holds the VM policies. There is currently one parameter: `max_last_backup`, the age in minutes after which the last backup of a VM is considered too old by the `vm_backups` sanity check. The default is `1500` (25 hours).
 
-These options can be specified in a global `node:` / `vm:` section, and then overridden per cluster. A value set for a cluster always wins over the global one, even an explicit `0`. A per-cluster `vm:` section must set `max_last_backup`.
+These options can be specified in a global `node:` / `vm:` / `storage:` section, and then overridden per cluster. A value set for a cluster always wins over the global one, even an explicit `0`. A per-cluster `vm:` section must set `max_last_backup`.
 
 Here is a configuration file showing this in action:
 
@@ -186,6 +189,9 @@ node:
 vm:
   # Age of the last backup of a VM, in minutes, after which it is too old
   max_last_backup: 1500
+storage:
+  # Space to keep free on a storage receiving disks (in bytes)
+  diskminimum: 10737418240
 clusters:
   - name: my-test-cluster
     host: 192.168.1.10
@@ -229,8 +235,9 @@ Each entry of `clusters:` accepts these keys:
 | `ssl_verify` | | `false` | Verify the HTTPS certificate of the API |
 | `node` | | global `node:` | Per-cluster `cpufactor` / `memoryminimum` |
 | `vm` | | global `vm:` | Per-cluster `max_last_backup` |
+| `storage` | | global `storage:` | Per-cluster `diskminimum` |
 
-At the top level, `node:` (`cpufactor`, `memoryminimum`) and `vm:` (`max_last_backup`) set the defaults of every cluster, as described above.
+At the top level, `node:` (`cpufactor`, `memoryminimum`), `vm:` (`max_last_backup`) and `storage:` (`diskminimum`) set the defaults of every cluster, as described above.
 
 ## Usage
 
@@ -279,6 +286,8 @@ Commands:
   report                  Generate a resource usage report for the cluster
   sanitycheck             Check status of proxmox Cluster
   status                  Show cluster status
+  storage evacuate        Evacuate a storage by moving the disks of its VMs,
+                          live,...
   storage list            List storages in the cluster
   task get                Get detailled information about a task
   task list               List tasks in the cluster
@@ -448,6 +457,40 @@ How it works:
 
 The source node must be online.
 
+### storage evacuate
+
+`storage evacuate STORAGE [TARGET]...` empties a storage: it moves the disks of the VMs it holds to other storages, for instance before decommissioning or rebuilding it. Each disk is moved with the Proxmox `move_disk` API (`qm disk move`): live, with a drive mirror, when the VM runs, as a copy when it is stopped. The VMs stay on their node.
+
+```shell
+$ pvecontrol storage evacuate local-lvm --node pve-node-1 --dry-run
+INFO:root:Proxmox cluster: my-test-cluster
+INFO:root:Disk unused0 of VM 1001 (vm-a) is unused, use --include-unused to move it
+WARNING:root:Volume local-lvm:vm-1042-disk-0 belongs to no VM, it can't be moved
+Moving disk scsi0 (local-lvm:vm-1001-disk-0, 32.0 GiB) of VM 1001 (vm-a) on pve-node-1 from local-lvm to local-zfs
+Moving disk efidisk0 (local-lvm:vm-1001-disk-1, 4.0 MiB) of VM 1001 (vm-a) on pve-node-1 from local-lvm to local-zfs
+The source volumes are deleted once copied
+Confirm [y/N]: n
+ERROR:root:Aborting
+```
+
+How it works:
+
+- **Local and shared storages**: a shared storage (Ceph RBD, NFS, iSCSI...) is evacuated for the VMs of every node, `--node NODE` (repeatable) restricts it to the VMs of some nodes. A local storage (`local-lvm`, `local-zfs`...) is a different storage on each node under the same name: `--node` is then mandatory, so as not to empty it on every node by mistake.
+- **Which disks**: the disks of the current config of the VMs that are on the storage: hard disks, EFI disk, TPM state and cloud-init drive. ISO images and passed through devices are not volumes of the storage. The unused disks (`unusedN`) are only moved with `--include-unused`, they are left with an info message otherwise.
+- **Volumes no disk references**: the volumes of the storage that are no disk of a VM config (a volume of a deleted VM, a snapshot or suspended VM state, a volume of a VM of another node on a local storage...) are reported with a warning. Proxmox can only move the disk of a VM, they are left on the storage and don't make the evacuation fail.
+- **Source volume**: once a disk is copied, its source volume is deleted. With `--keep-source`, Proxmox keeps it as an unused disk of the VM instead. Proxmox refuses to delete the source of a disk a snapshot uses: the disks of a VM with snapshots are skipped with a warning unless `--keep-source` is given.
+- **`--filter COLUMN REGEXP` / `--exclude COLUMN REGEXP`**: select the VMs whose disks are moved on the columns of `vm list`, exactly as for [node evacuate](#node-evacuate). The VMs left out are logged and don't make the evacuation fail.
+- **Targets**: by default, every other storage of the same kind as the source, local or shared, that holds VM disks (`images` in its content), is available on an online node and has a known size. A disk of a VM goes to a target storage of the node of the VM: with `--node`, the storages of the other nodes are not considered, and not warned about. Targets can be given as storage names or glob patterns (`'nfs-*'`, quote them for your shell); the source storage, and the storages that don't meet these conditions, are skipped with a warning.
+- **`--ignore-kind`**: lifts the local / shared condition on the targets, to move disks from a local storage to a shared one or the other way around; the other conditions still apply, and a disk still goes to a storage of the node of its VM. A VM with a disk on a local storage can't be migrated live without moving that disk along, nor recovered by HA on another node: moving a disk of a VM managed by HA from a shared storage to a local one is logged with a warning.
+- **Free space**: a disk counts for its provisioned size, as the storage lists it, so a thin provisioned target never runs short. A target always keeps `diskminimum` bytes free, the disks already placed there included (see [Advanced configuration options](#advanced-configuration-options), 10 GiB by default). With `--thin-ignore-reserve`, the thin provisioned targets don't keep it: `lvmthin` and `rbd` storages, `zfspool` storages with `sparse`, and file storages (`dir`, `nfs`, `cifs`, `glusterfs`, `btrfs`) whose `preallocation` is not `falloc` nor `full`. Telling them apart takes the storage configuration (`GET /storage`, `Datastore.Audit` on the storages): when it can't be read, the reserve is kept everywhere, with a warning.
+- **Placement**: greedy, disk after disk in VM order, the templates last, each disk going to the target with the most room left on the node of its VM, the disks already placed included. A disk that fits nowhere is skipped with a warning.
+- **Locked VMs**: Proxmox refuses to move a disk of a locked VM. A VM locked when the cluster is read is skipped with a warning naming the lock; the lock is read again from the node right before each move, as for `node evacuate`.
+- **Moves**: one at a time, each one waited for before the next one, since Proxmox locks a VM during the move of one of its disks. `--follow` prints the log of each move. A move that Proxmox refuses or that fails is logged, and the evacuation goes on with the next disk. The disks of a VM whose node is not online are skipped.
+- **Templates and linked clones**: the disks of a template are moved like the others, after those of the other VMs. Proxmox can't delete a base image a linked clone still uses (qcow2 on a file storage), yet ends the move with `TASK OK`: moving the linked clones on the storage first frees it. On LVM-thin, the base image is deleted even with linked clones.
+- **Check**: once the disks are moved, the source storage is listed again; a moved disk whose source volume is still there (a base image whose linked clones are elsewhere, for instance) is reported as an error. Not with `--keep-source`, which keeps the source volumes on purpose.
+- **Confirmation**: the planned moves are displayed, then confirmation is asked unless `--force` is given. Declining it exits with code 1. `--dry-run` computes and displays the plan, but moves nothing.
+- **Exit code**: `1` when a disk to move is left on the storage (no target with enough room, locked VM, VM with snapshots without `--keep-source`, node not online, source volume still there after its move) or a move was refused or failed; `0` otherwise. A storage with nothing to move succeeds, even when no target is available.
+
 ### crs
 
 `crs show` and `crs set` manage the HA Cluster Resource Scheduler (CRS) settings, the `crs` option of the datacenter configuration (Datacenter > Options > Cluster Resource Scheduling in the web UI). They decide where the HA manager places and moves HA resources.
@@ -531,7 +574,7 @@ How it works:
 
 ### Tasks
 
-`task list` lists the tasks of the cluster, `task get UPID` shows a task, its status and its log. With `--wait` (`-w`), `task get` waits for the end of a running task; with `--follow` (`-f`), it prints its log while it runs. The same options are available on the commands that start a task (`vm migrate`, `vm start`, `vm shutdown`, `vm stop`, `vm restore`, `node evacuate`).
+`task list` lists the tasks of the cluster, `task get UPID` shows a task, its status and its log. With `--wait` (`-w`), `task get` waits for the end of a running task; with `--follow` (`-f`), it prints its log while it runs. The same options are available on the commands that start a task (`vm migrate`, `vm start`, `vm shutdown`, `vm stop`, `vm restore`, `node evacuate`). `storage evacuate` always waits for each disk move, and takes `--follow` only.
 
 Migrating a VM managed by HA starts a `hamigrate` task, which only asks the HA manager to migrate the VM and ends right away; the HA manager runs the actual migration in a task of its own a few seconds later. With `--wait` or `--follow`, `pvecontrol` finds that migration task and waits for it (or follows it) as well, then waits for the HA manager to record the end of the migration. Without them, only the `hamigrate` task is shown.
 
@@ -628,7 +671,7 @@ More generally, every option can be set with a `PVECONTROL_<COMMAND>_<OPTION>` v
 
 ### Using another configuration file
 
-`--config PATH` (or `PVECONTROL_CONFIG`) **replaces** `~/.config/pvecontrol/config.yaml`, it doesn't add to it: the given file is only layered on top of the default values shipped with `pvecontrol` (`cpufactor`, `memoryminimum`, `max_last_backup`), and nothing is read from your usual configuration file. The given file must therefore hold everything needed, clusters and credentials included.
+`--config PATH` (or `PVECONTROL_CONFIG`) **replaces** `~/.config/pvecontrol/config.yaml`, it doesn't add to it: the given file is only layered on top of the default values shipped with `pvecontrol` (`cpufactor`, `memoryminimum`, `max_last_backup`, `diskminimum`), and nothing is read from your usual configuration file. The given file must therefore hold everything needed, clusters and credentials included.
 
 This is deliberate: when two configuration files are merged, the `clusters:` lists are merged entry by entry, by position, so the first cluster of one file would be mixed with the first cluster of the other one.
 

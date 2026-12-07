@@ -19,11 +19,12 @@ from pvecontrol.config import configtemplate, list_clusters, set_config
 config_module = importlib.import_module("pvecontrol.config")
 
 
-def _make_cluster(name, node=None, vm=None):
+def _make_cluster(name, node=None, vm=None, storage=None):
     c = MagicMock()
     c.name = name
     c.node = node if node is not None else {}
     c.vm = vm if vm is not None else {}
+    c.storage = storage if storage is not None else {}
     return c
 
 
@@ -32,6 +33,7 @@ def _make_validconfig(cluster_names):
     vc.clusters = [_make_cluster(n) for n in cluster_names]
     vc.node = {"cpufactor": 2.5, "memoryminimum": 8589934592}
     vc.vm = {"max_last_backup": 1500}
+    vc.storage = {"diskminimum": 10737418240}
     return vc
 
 
@@ -125,9 +127,9 @@ class TestSetConfig(unittest.TestCase):
 
 class TestSetConfigDefaults(unittest.TestCase):
 
-    def _set_config(self, node=None, vm=None):
+    def _set_config(self, node=None, vm=None, storage=None):
         vc = _make_validconfig([])
-        vc.clusters = [_make_cluster("prod", node=node, vm=vm)]
+        vc.clusters = [_make_cluster("prod", node=node, vm=vm, storage=storage)]
         with patch.object(config_module, "config") as mock_config:
             mock_config.get.return_value = vc
             return set_config("prod")
@@ -136,6 +138,7 @@ class TestSetConfigDefaults(unittest.TestCase):
         result = self._set_config()
         self.assertEqual(result.node, {"cpufactor": 2.5, "memoryminimum": 8589934592})
         self.assertEqual(result.vm, {"max_last_backup": 1500})
+        self.assertEqual(result.storage, {"diskminimum": 10737418240})
 
     def test_global_defaults_fill_none_keys(self):
         result = self._set_config(node={"cpufactor": None, "memoryminimum": None})
@@ -145,6 +148,10 @@ class TestSetConfigDefaults(unittest.TestCase):
         result = self._set_config(node={"cpufactor": 4.0, "memoryminimum": 1024}, vm={"max_last_backup": 60})
         self.assertEqual(result.node, {"cpufactor": 4.0, "memoryminimum": 1024})
         self.assertEqual(result.vm, {"max_last_backup": 60})
+
+    def test_cluster_storage_overrides_global(self):
+        self.assertEqual(self._set_config(storage={"diskminimum": 0}).storage, {"diskminimum": 0})
+        self.assertEqual(self._set_config(storage={"diskminimum": None}).storage, {"diskminimum": 10737418240})
 
     def test_cluster_zero_values_are_kept(self):
         result = self._set_config(node={"memoryminimum": 0}, vm={"max_last_backup": 0})
@@ -157,6 +164,7 @@ def _make_temp_config(overrides=None):
         "clusters": [{"name": "test", "host": "127.0.0.1", "user": "root@pam", "password": "secret"}],
         "node": {"cpufactor": 2.5, "memoryminimum": 8589934592},
         "vm": {"max_last_backup": 1500},
+        "storage": {"diskminimum": 10737418240},
     }
     if overrides:
         content.update(overrides)

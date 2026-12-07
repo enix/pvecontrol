@@ -1,4 +1,5 @@
 import logging
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
@@ -7,6 +8,10 @@ from pvecontrol.models import api_kwargs
 from pvecontrol.utils import as_row, format_row, match_filters
 
 COLUMNS = ["vmid", "name", "status", "ha_state", "lock", "node", "cpus", "maxmem", "maxdisk", "tags"]
+
+# The config keys of the volumes of a VM: disks, EFI vars, TPM state and the unused disks
+DISK_KEY = re.compile(r"(ide|sata|scsi|virtio)\d+|efidisk0|tpmstate0|unused\d+")
+SIZE_UNITS = {"K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
 
 
 class VmStatus(Enum):
@@ -20,6 +25,31 @@ class VmStatus(Enum):
 
     def __str__(self):
         return self.name.lower()
+
+
+def parse_size(size):
+    """Bytes of a size in a drive of a VM config ("32G", "512M", or bytes alone), 0 when it can't be read"""
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([KMGT]?)", size or "")
+    if not match:
+        return 0
+    return int(float(match.group(1)) * SIZE_UNITS.get(match.group(2), 1))
+
+
+@dataclass(frozen=True)
+class VmDisk:
+    """A volume the current config of a VM references"""
+
+    key: str
+    volid: str
+    size: int
+
+    @property
+    def storage(self):
+        return self.volid.split(":", 1)[0]
+
+    @property
+    def unused(self):
+        return self.key.startswith("unused")
 
 
 @dataclass(eq=False)
@@ -69,6 +99,29 @@ class PVEVm(PVEVmData):
             self._config = self._api.nodes(self.node).qemu(self.vmid).config.get()
 
         return self._config
+
+    @property
+    def has_snapshots(self):
+        """The current config of a VM with snapshots names its parent snapshot"""
+        return "parent" in self.config
+
+    @property
+    def disks(self):
+        """The volumes of the current config of the VM, unused disks included, CD-ROMs and passed through devices
+        excluded. A cloud-init drive is a CD-ROM held on a storage, it is kept."""
+        disks = []
+        for key, value in self.config.items():
+            if not DISK_KEY.fullmatch(key):
+                continue
+            volid, *options = str(value).split(",")
+            # "none" (an empty drive), "cdrom" (the host drive) and /dev paths are not volumes of a storage
+            if ":" not in volid:
+                continue
+            if "media=cdrom" in options and "cloudinit" not in volid:
+                continue
+            size = next((option.split("=", 1)[1] for option in options if option.startswith("size=")), None)
+            disks.append(VmDisk(key, volid, parse_size(size)))
+        return disks
 
     def __str__(self):
         str_keys = [
@@ -121,6 +174,13 @@ class PVEVm(PVEVmData):
             return None
         upid = self._api.nodes(self.node).qemu(self.vmid).migrate.post(**options)
         return upid
+
+    def move_disk(self, disk, storage, delete=True):
+        """Move a disk of the VM to another storage, live when the VM runs, return the UPID of the move task.
+
+        With delete, the source volume is removed once copied, else Proxmox keeps it as an unused disk.
+        """
+        return self._api.nodes(self.node).qemu(self.vmid).move_disk.post(disk=disk, storage=storage, delete=int(delete))
 
     def current_lock(self):
         """Read the lock of the VM from its node now, "" when it is not locked.

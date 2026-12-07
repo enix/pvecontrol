@@ -40,6 +40,7 @@ class PVECluster:
         self._groups = None
         self._acls = None
         self._crs = None
+        self._storage_configs = None
         # With a password, ProxmoxAPI authenticates right away; with a token, the first call does
         try:
             self.api = ProxmoxAPI(host, timeout=timeout, verify_ssl=verify_ssl, **auth)
@@ -71,7 +72,7 @@ class PVECluster:
         proxmoxcluster = PVECluster(
             clusterconfig.name,
             clusterconfig.host,
-            config={"node": clusterconfig.node, "vm": clusterconfig.vm},
+            config={"node": clusterconfig.node, "vm": clusterconfig.vm, "storage": clusterconfig.storage},
             verify_ssl=clusterconfig.ssl_verify,
             timeout=clusterconfig.timeout,
             **auth,
@@ -394,6 +395,13 @@ class PVECluster:
         if self._users is None:
             self._users = [PVEUser.from_api(u) for u in self.api.access.users.get(full=1)]
         return self._users
+
+    @property
+    def storage_configs(self):
+        """The configuration of each storage of the datacenter (/storage), by storage name"""
+        if self._storage_configs is None:
+            self._storage_configs = {storage["storage"]: storage for storage in self.api.storage.get()}
+        return self._storage_configs
 
     @property
     def backup_jobs(self):

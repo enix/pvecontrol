@@ -1,0 +1,547 @@
+import json
+
+from types import SimpleNamespace
+from unittest.mock import patch
+from urllib.parse import parse_qs
+
+import proxmoxer.core
+import responses
+
+from click.testing import CliRunner
+
+from pvecontrol.actions.storage import evacuate
+from pvecontrol.models.node import NodeStatus
+from pvecontrol.models.storage import PVEStorage
+from pvecontrol.models.task import PVETask
+from pvecontrol.models.vm import PVEVm, VmDisk, parse_size
+from tests.fixtures.api import fake_node, fake_offline_vm, fake_storage_resource, fake_vm
+from tests.testcase import PVEControlTestcase, fake_current_lock
+
+GIB = 1024**3
+MIB = 1024**2
+UPID = "UPID:pve-devel-1:00001234:00005678:6AE38CD2:qmmove:100:root@pam:"
+
+# VM 100 (pve-devel-1) has its disks on local-lvm, VM 101 (pve-devel-1) and VM 102 (pve-devel-2) on ceph
+VM_CONFIGS = {
+    100: {
+        "name": "vm-100",
+        "scsi0": "local-lvm:vm-100-disk-0,size=10G,ssd=1",
+        "efidisk0": "local-lvm:vm-100-disk-1,efitype=4m,size=4M",
+        "unused0": "local-lvm:vm-100-disk-2",
+        "ide2": "local-lvm:vm-100-cloudinit,media=cdrom",
+        "ide0": "local:iso/debian.iso,media=cdrom",
+        "ide1": "none,media=cdrom",
+    },
+    101: {"name": "vm-101", "scsi0": "ceph:vm-101-disk-0,size=20G"},
+    102: {"name": "vm-102", "virtio0": "ceph:vm-102-disk-0,size=30G"},
+}
+
+
+def volume(storage, name, vmid, size):
+    return {"volid": f"{storage}:{name}", "vmid": vmid, "content": "images", "format": "raw", "size": size}
+
+
+# Volumes of the local storages by node, of the shared ones on every node
+LOCAL_VOLUMES = {
+    "pve-devel-1": {
+        "local-lvm": [
+            volume("local-lvm", "vm-100-disk-0", 100, 10 * GIB),
+            volume("local-lvm", "vm-100-disk-1", 100, 4 * MIB),
+            volume("local-lvm", "vm-100-disk-2", 100, 5 * GIB),
+            volume("local-lvm", "vm-100-cloudinit", 100, 4 * MIB),
+            # VM 999 doesn't exist, VM 102 is on pve-devel-2
+            volume("local-lvm", "vm-999-disk-0", 999, GIB),
+            volume("local-lvm", "vm-102-disk-0", 102, GIB),
+        ]
+    },
+}
+SHARED_VOLUMES = {
+    "ceph": [
+        volume("ceph", "vm-101-disk-0", 101, 20 * GIB),
+        volume("ceph", "vm-102-disk-0", 102, 30 * GIB),
+        # Not in the config of VM 103: a snapshot state, for instance
+        volume("ceph", "vm-103-state-snap1", 103, GIB),
+    ]
+}
+
+
+# /storage: local-zfs is not sparse, nfs2 preallocates its volumes, the others are thin provisioned
+STORAGE_CONFIGS = [
+    {"storage": "local-lvm", "type": "lvmthin", "thinpool": "data", "vgname": "pve"},
+    {"storage": "local-zfs", "type": "zfspool", "pool": "rpool/data"},
+    {"storage": "local-dir", "type": "dir", "path": "/srv"},
+    {"storage": "ceph", "type": "rbd", "pool": "vms"},
+    {"storage": "nfs", "type": "nfs", "server": "10.0.0.1", "export": "/nfs"},
+    {"storage": "nfs2", "type": "nfs", "server": "10.0.0.2", "export": "/nfs2", "preallocation": "full"},
+]
+
+
+def storage_resource(name, node, shared, plugintype, maxdisk, disk, content="images,rootdir"):
+    resource = fake_storage_resource(name, node["status"]["name"], shared=shared, plugin_type=plugintype)
+    resource.update({"maxdisk": maxdisk, "disk": disk, "content": content})
+    return resource
+
+
+class StorageEvacuateTestcase(PVEControlTestcase):
+    """3 online nodes. Local storages: local-lvm (lvmthin) everywhere, local-zfs on pve-devel-1 and pve-devel-2,
+    local-dir on pve-devel-1 holds no VM disk. Shared storages: ceph, nfs (800 GiB of room) and nfs2 (450 GiB)"""
+
+    local_zfs_disk = 50 * GIB
+
+    def _build_fixtures(self):
+        super()._build_fixtures()
+        self.vms[1] = fake_vm(101, self.nodes[0], status="stopped")
+        for vm in self.vms:
+            vm["config"] = VM_CONFIGS.get(vm["vmid"])
+        for node in self.nodes:
+            self.storage_resources += [
+                storage_resource("local-lvm", node, 0, "lvmthin", 100 * GIB, 10 * GIB),
+                storage_resource("ceph", node, 1, "rbd", 1000 * GIB, 100 * GIB),
+                storage_resource("nfs", node, 1, "nfs", 1000 * GIB, 100 * GIB),
+                storage_resource("nfs2", node, 1, "nfs", 500 * GIB, 0),
+            ]
+        for node in self.nodes[:2]:
+            self.storage_resources.append(
+                storage_resource("local-zfs", node, 0, "zfspool", 100 * GIB, self.local_zfs_disk)
+            )
+        self.storage_resources.append(
+            storage_resource("local-dir", self.nodes[0], 0, "dir", 100 * GIB, 0, "iso,backup")
+        )
+        # Copies, the moves remove their source volumes; a shared storage has one list for every node
+        shared = {storage: list(SHARED_VOLUMES.get(storage, [])) for storage in ("ceph", "nfs", "nfs2")}
+        for node in self.nodes:
+            name = node["status"]["name"]
+            contents = self.storages_contents[name]
+            for storage in ("local-lvm", "local-zfs", "local-dir"):
+                contents[storage] = list(LOCAL_VOLUMES.get(name, {}).get(storage, []))
+            contents.update(shared)
+
+    storage_configs = STORAGE_CONFIGS
+
+    def _register_api(self, rsps):
+        """The routes evacuate reads: the content of the storages and the config of the VMs, on online nodes only,
+        and the config of the storages"""
+        if self.storage_configs is None:
+            # A token without Datastore.Audit on the storages
+            rsps.get("https://host:8006/api2/json/storage", status=403, json={"data": None})
+        else:
+            self.responses_get("/api2/json/storage", data=self.storage_configs)
+        online = {n["status"]["name"] for n in self.nodes if n["status"]["online"]}
+        for resource in self.storage_resources:
+            if resource["node"] in online:
+                # Read on each call: the content changes as the disks are moved
+                volumes = self.storages_contents[resource["node"]][resource["storage"]]
+                rsps.add_callback(
+                    responses.GET,
+                    f"https://host:8006/api2/json/nodes/{resource['node']}/storage/{resource['storage']}/content",
+                    callback=lambda _request, volumes=volumes: (200, {}, json.dumps({"data": volumes})),
+                )
+        for vm in self.vms:
+            if vm["node"] in online:
+                self.responses_get(f"/api2/json/nodes/{vm['node']}/qemu/{vm['vmid']}/config")
+
+    def _fake_move_disk(self, errors=None, kept=()):
+        """PVEVm.move_disk() raising the API error of each VM in errors, by vmid, else removing the source volume
+        from the storage when asked to, except for the VMs in kept, as Proxmox does for a base image in use"""
+
+        def move_disk(vm, disk, _storage, delete=True):
+            if vm.vmid in (errors or {}):
+                raise proxmoxer.core.ResourceException(500, "Internal Server Error", errors[vm.vmid])
+            volid = vm.config[disk].split(",")[0]
+            if delete and vm.vmid not in kept:
+                for contents in self.storages_contents.values():
+                    for volumes in contents.values():
+                        volumes[:] = [volume for volume in volumes if volume["volid"] != volid]
+            return UPID
+
+        return move_disk
+
+    # Each option of the run is an argument, they are most of the locals
+    # pylint: disable-next=too-many-locals
+    def _evacuate(
+        self,
+        args,
+        confirmation="yes",
+        task_exitstatus="OK",
+        locks=None,
+        move_errors=None,
+        refresh=None,
+        waited=None,
+        kept=(),
+    ):
+        """Run storage evacuate, return the result and the move_disk calls as (vmid, disk, storage, delete)"""
+        task = PVETask(None, UPID, summary={"endtime": 1, "status": task_exitstatus})
+        with (
+            responses.RequestsMock() as rsps,
+            patch("pvecontrol.actions.storage.PVECluster.create_from_config", return_value=self.cluster),
+            patch.object(self.cluster, "refresh", side_effect=refresh),
+            patch("pvecontrol.actions.storage.print_task", return_value=task, side_effect=waited) as print_task,
+            patch.object(PVEVm, "current_lock", autospec=True, side_effect=fake_current_lock(locks)),
+            patch.object(
+                PVEVm, "move_disk", autospec=True, side_effect=self._fake_move_disk(move_errors, kept)
+            ) as move_disk,
+            self.assertLogs(level="DEBUG") as logs,
+        ):
+            with patch("tests.fixtures.api.responses", rsps):
+                self._register_api(rsps)
+            rsps.assert_all_requests_are_fired = False
+            result = CliRunner().invoke(
+                evacuate, args, obj={"args": SimpleNamespace(cluster="test")}, input=f"{confirmation}\n"
+            )
+        self.logs = [record.getMessage() for record in logs.records]
+        # Every move is waited for: the next one may be a disk of the same VM
+        assert all(call.kwargs["wait"] for call in print_task.call_args_list)
+        calls = [(c.args[0].vmid, c.args[1], c.args[2], c.kwargs["delete"]) for c in move_disk.call_args_list]
+        return result, calls
+
+    def _logged(self, text):
+        return any(text in message for message in self.logs)
+
+
+class LocalStorageTestcase(StorageEvacuateTestcase):
+
+    def test_unknown_storage(self):
+        result, calls = self._evacuate(["nope"])
+        assert result.exit_code == 1
+        assert calls == []
+        assert self._logged("Storage nope does not exist")
+
+    def test_local_storage_needs_node(self):
+        result, calls = self._evacuate(["local-lvm"])
+        assert result.exit_code == 1
+        assert calls == []
+        assert self._logged("local-lvm is a local storage, select the node(s)")
+
+    def test_storage_not_on_node(self):
+        result, _ = self._evacuate(["local-zfs", "--node", "pve-devel-3"])
+        assert result.exit_code == 1
+        assert self._logged("Storage local-zfs is not on node pve-devel-3")
+
+    def test_evacuation(self):
+        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1"])
+        assert result.exit_code == 0, result.output
+        # local-zfs is the only local storage of the node holding VM disks: not local-dir, not the shared ones
+        assert sorted(calls) == [
+            (100, "efidisk0", "local-zfs", True),
+            (100, "ide2", "local-zfs", True),
+            (100, "scsi0", "local-zfs", True),
+        ]
+        assert "Moving disk scsi0 (local-lvm:vm-100-disk-0, 10.0 GiB) of VM 100" in result.output
+        assert "The source volumes are deleted once copied" in result.output
+        assert self._logged("Disk unused0 of VM 100 (vm-100) is unused, use --include-unused")
+        assert self._logged("Volume local-lvm:vm-999-disk-0 belongs to no VM")
+        assert self._logged("Volume local-lvm:vm-102-disk-0 on node pve-devel-1 belongs to VM 102, which is on node")
+
+    def test_include_unused_keep_source(self):
+        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1", "--include-unused", "--keep-source"])
+        assert result.exit_code == 0, result.output
+        assert (100, "unused0", "local-zfs", False) in calls
+        assert len(calls) == 4
+        assert "The source volumes are kept as unused disks" in result.output
+
+    def test_nothing_to_move(self):
+        # local-lvm of pve-devel-2 holds no disk: no target needed
+        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-2", "nope"])
+        assert result.exit_code == 0
+        assert calls == []
+        assert self._logged("No disk to move")
+
+    def test_ignore_kind(self):
+        # From local-lvm to the shared ceph, which has the most room
+        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1", "--ignore-kind", "ceph", "local-dir"])
+        assert result.exit_code == 0, result.output
+        assert {storage for _, _, storage, _ in calls} == {"ceph"}
+        assert len(calls) == 3
+        assert self._logged("Target storage local-dir on node pve-devel-1 does not hold VM disks")
+        assert not self._logged("the source storage is local")
+
+    def test_targets_of_other_nodes_ignored(self):
+        # local-zfs of pve-devel-2 is out of --node: no warning about it, whatever its status
+        next(s for s in self.cluster.storages if (s.node, s.storage) == ("pve-devel-2", "local-zfs")).status = "unknown"
+        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1", "local-zfs"])
+        assert result.exit_code == 0, result.output
+        assert len(calls) == 3
+        assert not self._logged("Target storage local-zfs on node pve-devel-2")
+
+    def test_explicit_target_of_other_kind(self):
+        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1", "ceph", "local-dir", "local-lvm"])
+        assert result.exit_code == 1
+        assert calls == []
+        assert self._logged("Target storage ceph on node pve-devel-1 is shared, the source storage is local")
+        assert self._logged("Target storage local-dir on node pve-devel-1 does not hold VM disks")
+        assert self._logged("Target storage local-lvm is the source storage")
+        assert self._logged("not fully evacuated, no target storage for disk(s): 100/scsi0, 100/efidisk0, 100/ide2")
+
+
+class FullTargetTestcase(StorageEvacuateTestcase):
+    # Keeping diskminimum (10 GiB) free, local-zfs has room for scsi0 (10 GiB) and efidisk0 (4 MiB), not for the
+    # cloud-init drive
+    local_zfs_disk = 100 * GIB - 10 * GIB - 10 * GIB - 6 * MIB
+
+    def test_space_is_accounted(self):
+        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1"])
+        assert result.exit_code == 1
+        assert [call[:2] for call in calls] == [(100, "scsi0"), (100, "efidisk0")]
+        assert self._logged("No target storage with 4.0 MiB free on node pve-devel-1 for disk ide2")
+        assert self._logged("Storage local-lvm not fully evacuated, no target storage for disk(s): 100/ide2")
+
+    def test_diskminimum(self):
+        # No reserve leaves room for everything
+        self.cluster.config["storage"]["diskminimum"] = 0
+        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1"])
+        assert result.exit_code == 0
+        assert len(calls) == 3
+
+
+class FullThickTargetTestcase(FullTargetTestcase):
+
+    def test_thin_ignore_reserve_on_thick(self):
+        # local-zfs is not sparse: its reserve is kept
+        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1", "--thin-ignore-reserve"])
+        assert result.exit_code == 1
+        assert len(calls) == 2
+
+    def test_thin_ignore_reserve_on_sparse(self):
+        self.storage_configs = [
+            {**config, "sparse": 1} if config["type"] == "zfspool" else config for config in STORAGE_CONFIGS
+        ]
+        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1", "--thin-ignore-reserve"])
+        assert result.exit_code == 0, result.output
+        assert len(calls) == 3
+        assert self._logged("Storage local-zfs is thin provisioned, its reserve is ignored")
+
+
+class SharedStorageTestcase(StorageEvacuateTestcase):
+
+    def test_evacuation(self):
+        result, calls = self._evacuate(["ceph"])
+        assert result.exit_code == 0, result.output
+        # nfs has the most room; s3, of unknown size, and the local storages are no targets
+        assert calls == [(101, "scsi0", "nfs", True), (102, "virtio0", "nfs", True)]
+        assert self._logged("Volume ceph:vm-103-state-snap1 is not a disk of the current config of VM 103")
+
+    def test_ignore_kind_to_local(self):
+        self.cluster.get_vm(102).hastate = "started"
+        result, calls = self._evacuate(["ceph", "--ignore-kind", "local-*"])
+        assert result.exit_code == 0, result.output
+        # local-lvm (90 GiB free) has more room than local-zfs (50 GiB free) on both nodes
+        assert calls == [(101, "scsi0", "local-lvm", True), (102, "virtio0", "local-lvm", True)]
+        assert self._logged("VM 102 (vm-102) is managed by HA, its disk virtio0 on local storage local-lvm keeps it")
+        assert not self._logged("VM 101 (vm-101) is managed by HA")
+
+    def test_other_kind_without_ignore_kind(self):
+        result, calls = self._evacuate(["ceph", "local-*"])
+        assert result.exit_code == 1
+        assert calls == []
+        assert self._logged("Target storage local-lvm on node pve-devel-1 is local, the source storage is shared")
+
+    def test_templates_last(self):
+        # Template 101 is moved after VM 102: its linked clones, moved first, would free its base image
+        # pylint: disable-next=protected-access
+        self.cluster.get_vm(101)._config = {**VM_CONFIGS[101], "template": 1}
+        result, calls = self._evacuate(["ceph"])
+        assert result.exit_code == 0, result.output
+        assert [vmid for vmid, *_ in calls] == [102, 101]
+
+    def test_source_kept(self):
+        # Proxmox ends the move with TASK OK but keeps the source of VM 101: a base image a linked clone uses
+        result, calls = self._evacuate(["ceph"], kept={101})
+        assert result.exit_code == 1
+        assert len(calls) == 2
+        assert self._logged("Volume ceph:vm-101-disk-0 of disk scsi0 of VM 101 is still on storage ceph after its move")
+        assert self._logged("not fully evacuated, source volume(s) of moved disk(s) still there: 101/scsi0")
+        assert not self._logged("vm-102-disk-0 of disk")
+
+    def test_source_kept_on_purpose(self):
+        # With --keep-source, the source volumes stay as unused disks: nothing to check
+        result, _ = self._evacuate(["ceph", "--keep-source"])
+        assert result.exit_code == 0
+        assert not self._logged("still on storage")
+
+    def test_targets(self):
+        result, calls = self._evacuate(["ceph", "nfs2", "nope"])
+        assert result.exit_code == 0
+        assert {storage for _, _, storage, _ in calls} == {"nfs2"}
+        assert self._logged("No storage match the pattern nope")
+
+    def test_target_pattern(self):
+        # nfs (900 GiB free) keeps 20 GiB of room, nfs2 (500 GiB free) none: the 20 GiB disk of VM 101 fills nfs,
+        # the shared room is accounted once whatever the node of the VM, the 30 GiB disk of VM 102 fits nowhere
+        self.cluster.config["storage"]["diskminimum"] = 880 * GIB
+        result, calls = self._evacuate(["ceph", "nfs*"])
+        assert result.exit_code == 1
+        assert calls == [(101, "scsi0", "nfs", True)]
+        assert self._logged("not fully evacuated, no target storage for disk(s): 102/virtio0")
+
+    def test_thin_ignore_reserve(self):
+        # nfs is thin provisioned: without its reserve, it has room for both disks; nfs2 preallocates its volumes
+        self.cluster.config["storage"]["diskminimum"] = 880 * GIB
+        result, calls = self._evacuate(["ceph", "nfs*", "--thin-ignore-reserve"])
+        assert result.exit_code == 0, result.output
+        assert calls == [(101, "scsi0", "nfs", True), (102, "virtio0", "nfs", True)]
+        assert self._logged("Storage nfs is thin provisioned, its reserve is ignored")
+        assert not self._logged("Storage nfs2 is thin provisioned")
+
+    def test_thin_ignore_reserve_without_storage_config(self):
+        self.storage_configs = None
+        self.cluster.config["storage"]["diskminimum"] = 880 * GIB
+        result, calls = self._evacuate(["ceph", "nfs*", "--thin-ignore-reserve"])
+        assert result.exit_code == 1
+        assert calls == [(101, "scsi0", "nfs", True)]
+        assert self._logged("Can't read the storage configuration, the reserve is kept on every target")
+
+    def test_node_option(self):
+        result, calls = self._evacuate(["ceph", "--node", "pve-devel-1"])
+        assert result.exit_code == 0
+        assert calls == [(101, "scsi0", "nfs", True)]
+        # VM 103 is on pve-devel-2, out of scope
+        assert not self._logged("config of VM 103")
+
+    def test_filter_exclude(self):
+        result, calls = self._evacuate(["ceph", "--exclude", "vmid", "^101$"])
+        assert result.exit_code == 0
+        assert [vmid for vmid, *_ in calls] == [102]
+        assert self._logged("VM 101 (vm-101) is excluded by --filter / --exclude")
+        result, calls = self._evacuate(["ceph", "--filter", "status", "stopped"])
+        assert [vmid for vmid, *_ in calls] == [101]
+
+    def test_locked(self):
+        self.cluster.get_vm(101).lock = "backup"
+        result, calls = self._evacuate(["ceph"], locks={102: "snapshot"})
+        assert result.exit_code == 1
+        assert calls == []
+        assert self._logged("VM 101 (vm-101) is locked (backup), skipping disk scsi0")
+        assert self._logged("VM 102 (vm-102) is now locked (snapshot), skipping disk virtio0")
+        assert self._logged("not fully evacuated, disk(s) of locked VM(s): 101/scsi0, 102/virtio0")
+
+    def test_snapshots(self):
+        # pylint: disable-next=protected-access
+        self.cluster.get_vm(101)._config = {**VM_CONFIGS[101], "parent": "snap1"}
+        result, calls = self._evacuate(["ceph"])
+        assert result.exit_code == 1
+        assert [vmid for vmid, *_ in calls] == [102]
+        assert self._logged("not fully evacuated, disk(s) of VM(s) with snapshots, which need --keep-source: 101/scsi0")
+        result, calls = self._evacuate(["ceph", "--keep-source"])
+        assert result.exit_code == 0
+        assert (101, "scsi0", "nfs", False) in calls
+
+    def test_move_refused(self):
+        result, calls = self._evacuate(["ceph"], move_errors={101: "you can't move a disk"})
+        assert result.exit_code == 1
+        # The next disk is moved anyway
+        assert [vmid for vmid, *_ in calls] == [101, 102]
+        assert self._logged("Error moving disk scsi0 of VM 101 (vm-101)")
+        assert self._logged("Move failed for disk(s): 101/scsi0")
+
+    def test_move_task_failed(self):
+        result, calls = self._evacuate(["ceph"], task_exitstatus="storage migration failed")
+        assert result.exit_code == 1
+        assert len(calls) == 2
+        assert self._logged("Move failed for disk(s): 101/scsi0, 102/virtio0")
+
+    def test_node_goes_offline_during_a_move(self):
+        node = self.cluster.find_node("pve-devel-1")
+        # What the cluster status says, refresh() reads it
+        status = {"pve-devel-1": NodeStatus.ONLINE}
+
+        def node_goes_offline(*_args, **_kwargs):
+            status["pve-devel-1"] = NodeStatus.OFFLINE
+            return PVETask(None, UPID, summary={"endtime": 1, "status": "OK"})
+
+        def refresh():
+            node.status = status["pve-devel-1"]
+
+        result, calls = self._evacuate(
+            ["local-lvm", "--node", "pve-devel-1"], refresh=refresh, waited=node_goes_offline
+        )
+        assert result.exit_code == 1
+        assert [disk for _, disk, *_ in calls] == ["scsi0"]
+        # pve-devel-1 went offline during the move of scsi0: the next disks are left before their lock is read from it
+        assert self._logged("not fully evacuated, disk(s) of VM(s) on a node not online: 100/efidisk0, 100/ide2")
+        assert not self._logged("Move failed")
+
+    def test_dry_run(self):
+        result, calls = self._evacuate(["ceph", "--dry-run"])
+        assert result.exit_code == 0
+        assert calls == []
+        assert "Dry run, skipping move" in result.output
+
+    def test_force(self):
+        # No answer: --force doesn't ask
+        result, calls = self._evacuate(["ceph", "--force"], confirmation="")
+        assert result.exit_code == 0, result.output
+        assert len(calls) == 2
+        assert "Confirm" not in result.output
+
+    def test_declined(self):
+        result, calls = self._evacuate(["ceph"], confirmation="no")
+        assert result.exit_code == 1
+        assert calls == []
+
+
+class OfflineNodeTestcase(StorageEvacuateTestcase):
+    """pve-devel-3 is offline, with VM 105 whose disk is on ceph"""
+
+    def _build_fixtures(self):
+        super()._build_fixtures()
+        self.nodes[2] = fake_node(3, online=False)
+        self.vms.append(fake_offline_vm(105, self.nodes[2]))
+        ceph = [*SHARED_VOLUMES["ceph"], volume("ceph", "vm-105-disk-0", 105, GIB)]
+        for contents in self.storages_contents.values():
+            contents["ceph"] = ceph
+
+    def test_vm_on_offline_node(self):
+        # No call reaches pve-devel-3: the response mock has no route for it
+        result, calls = self._evacuate(["ceph"])
+        assert result.exit_code == 1
+        assert [vmid for vmid, *_ in calls] == [101, 102]
+        assert self._logged("VM 105 () is on node pve-devel-3, which is not online")
+        assert self._logged("disk(s) of VM(s) on a node not online: 105 (1 volume(s))")
+
+    def test_excluded_vm_on_offline_node(self):
+        result, _ = self._evacuate(["ceph", "--exclude", "vmid", "^105$"])
+        assert result.exit_code == 0
+        assert not self._logged("not online")
+
+
+class VmDiskTestcase(PVEControlTestcase):
+
+    def test_thin_provisioned(self):
+        def thin(plugintype, **config):
+            return PVEStorage(None, plugintype=plugintype).thin_provisioned(config)
+
+        assert thin("lvmthin") and thin("rbd")
+        assert not thin("lvm") and not thin("iscsi")
+        assert thin("zfspool", sparse=1) and not thin("zfspool")
+        assert thin("dir") and thin("nfs", preallocation="metadata") and thin("cifs", preallocation="off")
+        assert not thin("nfs", preallocation="full") and not thin("dir", preallocation="falloc")
+
+    def test_parse_size(self):
+        assert parse_size("10G") == 10 * GIB
+        assert parse_size("4M") == 4 * MIB
+        assert parse_size("1.5T") == int(1.5 * 1024**4)
+        assert parse_size("1024") == 1024
+        assert parse_size(None) == 0
+        assert parse_size("big") == 0
+
+    def test_disks(self):
+        vm = self.cluster.get_vm(100)
+        vm._config = VM_CONFIGS[100]  # pylint: disable=protected-access
+        disks = {disk.key: disk for disk in vm.disks}
+        # The ISO, the empty drive and the name are not disks, the cloud-init drive is
+        assert set(disks) == {"scsi0", "efidisk0", "unused0", "ide2"}
+        assert disks["scsi0"] == VmDisk("scsi0", "local-lvm:vm-100-disk-0", 10 * GIB)
+        assert disks["scsi0"].storage == "local-lvm"
+        assert disks["unused0"].unused
+        assert disks["unused0"].size == 0
+        assert not vm.has_snapshots
+
+    @responses.activate
+    def test_move_disk(self):
+        url = "https://host:8006/api2/json/nodes/pve-devel-1/qemu/100/move_disk"
+        responses.post(url, json={"data": UPID})
+        vm = self.cluster.get_vm(100)
+        assert vm.move_disk("scsi0", "ceph") == UPID
+        assert parse_qs(responses.calls[0].request.body) == {"disk": ["scsi0"], "storage": ["ceph"], "delete": ["1"]}
+        vm.move_disk("scsi0", "ceph", delete=False)
+        assert parse_qs(responses.calls[1].request.body)["delete"] == ["0"]

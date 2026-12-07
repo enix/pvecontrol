@@ -99,6 +99,9 @@ class PVEEmptyClusterTestcase(unittest.TestCase):
             "vm": {
                 "max_last_backup": 100,
             },
+            "storage": {
+                "diskminimum": 10 * 1024**3,
+            },
         }
 
     # Messages logged by the last _invoke_logged
