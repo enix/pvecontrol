@@ -12,10 +12,10 @@ from click.testing import CliRunner
 from pvecontrol.actions.storage import evacuate
 from pvecontrol.models.node import NodeStatus
 from pvecontrol.models.storage import PVEStorage
-from pvecontrol.models.task import PVETask
+from pvecontrol.models.task import PVETask, TaskRunningStatus
 from pvecontrol.models.vm import PVEVm, VmDisk, parse_size
 from tests.fixtures.api import fake_node, fake_offline_vm, fake_storage_resource, fake_vm
-from tests.testcase import PVEControlTestcase, fake_current_lock
+from tests.testcase import PVEControlTestcase
 
 GIB = 1024**3
 MIB = 1024**2
@@ -30,6 +30,8 @@ VM_CONFIGS = {
         "unused0": "local-lvm:vm-100-disk-2",
         "ide2": "local-lvm:vm-100-cloudinit,media=cdrom",
         "ide0": "local:iso/debian.iso,media=cdrom",
+        # An ISO image, not the cloud-init drive Proxmox generates
+        "ide3": "local-lvm:iso/cloudinit.iso,media=cdrom",
         "ide1": "none,media=cdrom",
     },
     101: {"name": "vm-101", "scsi0": "ceph:vm-101-disk-0,size=20G"},
@@ -117,6 +119,10 @@ class StorageEvacuateTestcase(PVEControlTestcase):
             contents.update(shared)
 
     storage_configs = STORAGE_CONFIGS
+    # The (node, storage) pairs whose content can't be read
+    unavailable = ()
+    # The digest passed to each move_disk call of the last run, by vmid
+    digests = None
 
     def _register_api(self, rsps):
         """The routes evacuate reads: the content of the storages and the config of the VMs, on online nodes only,
@@ -128,7 +134,14 @@ class StorageEvacuateTestcase(PVEControlTestcase):
             self.responses_get("/api2/json/storage", data=self.storage_configs)
         online = {n["status"]["name"] for n in self.nodes if n["status"]["online"]}
         for resource in self.storage_resources:
-            if resource["node"] in online:
+            if (resource["node"], resource["storage"]) in self.unavailable:
+                # As Proxmox answers for a storage it can't activate on the node
+                rsps.get(
+                    f"https://host:8006/api2/json/nodes/{resource['node']}/storage/{resource['storage']}/content",
+                    status=500,
+                    json={"data": None},
+                )
+            elif resource["node"] in online:
                 # Read on each call: the content changes as the disks are moved
                 volumes = self.storages_contents[resource["node"]][resource["storage"]]
                 rsps.add_callback(
@@ -144,7 +157,7 @@ class StorageEvacuateTestcase(PVEControlTestcase):
         """PVEVm.move_disk() raising the API error of each VM in errors, by vmid, else removing the source volume
         from the storage when asked to, except for the VMs in kept, as Proxmox does for a base image in use"""
 
-        def move_disk(vm, disk, _storage, delete=True):
+        def move_disk(vm, disk, _storage, delete=True, digest=None):  # pylint: disable=unused-argument
             if vm.vmid in (errors or {}):
                 raise proxmoxer.core.ResourceException(500, "Internal Server Error", errors[vm.vmid])
             volid = vm.config[disk].split(",")[0]
@@ -155,6 +168,19 @@ class StorageEvacuateTestcase(PVEControlTestcase):
             return UPID
 
         return move_disk
+
+    @staticmethod
+    def _fake_read_config(locks=None, changes=None):
+        """PVEVm.read_config() reading the lock of each VM from locks and the changes of its config from changes,
+        both by vmid"""
+
+        def read_config(vm):
+            # pylint: disable-next=protected-access
+            vm._config = {**vm.config, **(changes or {}).get(vm.vmid, {})}
+            vm.lock = (locks or {}).get(vm.vmid, "")
+            return vm.config
+
+        return read_config
 
     # Each option of the run is an argument, they are most of the locals
     # pylint: disable-next=too-many-locals
@@ -168,6 +194,7 @@ class StorageEvacuateTestcase(PVEControlTestcase):
         refresh=None,
         waited=None,
         kept=(),
+        changes=None,
     ):
         """Run storage evacuate, return the result and the move_disk calls as (vmid, disk, storage, delete)"""
         task = PVETask(None, UPID, summary={"endtime": 1, "status": task_exitstatus})
@@ -176,7 +203,7 @@ class StorageEvacuateTestcase(PVEControlTestcase):
             patch("pvecontrol.actions.storage.PVECluster.create_from_config", return_value=self.cluster),
             patch.object(self.cluster, "refresh", side_effect=refresh),
             patch("pvecontrol.actions.storage.print_task", return_value=task, side_effect=waited) as print_task,
-            patch.object(PVEVm, "current_lock", autospec=True, side_effect=fake_current_lock(locks)),
+            patch.object(PVEVm, "read_config", autospec=True, side_effect=self._fake_read_config(locks, changes)),
             patch.object(
                 PVEVm, "move_disk", autospec=True, side_effect=self._fake_move_disk(move_errors, kept)
             ) as move_disk,
@@ -192,6 +219,7 @@ class StorageEvacuateTestcase(PVEControlTestcase):
         # Every move is waited for: the next one may be a disk of the same VM
         assert all(call.kwargs["wait"] for call in print_task.call_args_list)
         calls = [(c.args[0].vmid, c.args[1], c.args[2], c.kwargs["delete"]) for c in move_disk.call_args_list]
+        self.digests = {c.args[0].vmid: c.kwargs["digest"] for c in move_disk.call_args_list}
         return result, calls
 
     def _logged(self, text):
@@ -477,6 +505,85 @@ class SharedStorageTestcase(StorageEvacuateTestcase):
         result, calls = self._evacuate(["ceph"], confirmation="no")
         assert result.exit_code == 1
         assert calls == []
+
+
+class SharedStorageChangesTestcase(StorageEvacuateTestcase):
+    """What changes between the plan and the moves, or during them"""
+
+    def test_target_full_at_move(self):
+        # Another workload fills nfs while the disk of VM 101 moves: the plan said there was room for VM 102 too
+        def refresh():
+            for storage in self.cluster.storages:
+                if storage.storage == "nfs":
+                    storage.disk = 990 * GIB - 20 * GIB
+
+        result, calls = self._evacuate(["ceph", "nfs"], refresh=refresh)
+        assert result.exit_code == 1
+        assert [vmid for vmid, *_ in calls] == [101]
+        assert self._logged(
+            "Target storage nfs has 30.0 GiB free now, not enough for disk virtio0 of VM 102 (30.0 GiB)"
+        )
+        assert self._logged("not fully evacuated, no target storage for disk(s): 102/virtio0")
+
+    def test_disk_changed_since_the_plan(self):
+        changes = {101: {"digest": "abc"}, 102: {"virtio0": "ceph:vm-102-disk-1,size=30G"}}
+        result, calls = self._evacuate(["ceph"], changes=changes)
+        assert result.exit_code == 1
+        assert [vmid for vmid, *_ in calls] == [101]
+        # The move is refused by Proxmox if the config changes after it was read
+        assert self.digests == {101: "abc"}
+        assert self._logged("Disk virtio0 of VM 102 (vm-102) is ceph:vm-102-disk-1 now, not ceph:vm-102-disk-0 anymore")
+        assert self._logged("not fully evacuated, disk(s) changed in their VM config since the plan: 102/virtio0")
+
+    def test_move_task_vanished(self):
+        def vanished(*_args, **_kwargs):
+            task = PVETask(None, UPID, summary={"endtime": 1, "status": "OK"})
+            task.runningstatus = TaskRunningStatus.VANISHED
+            return task
+
+        result, calls = self._evacuate(["ceph"], waited=vanished)
+        assert result.exit_code == 1
+        assert len(calls) == 2
+        assert self._logged("The result of the move of disk scsi0 of VM 101 is unknown, task")
+        assert self._logged("Move failed for disk(s): 101/scsi0, 102/virtio0")
+
+    def test_source_unavailable_on_a_node(self):
+        # A failed NFS mount on pve-devel-1: the content is read through pve-devel-2
+        self.unavailable = {("pve-devel-1", "ceph")}
+        for storage in self.cluster.storages:
+            if (storage.node, storage.storage) == ("pve-devel-1", "ceph"):
+                storage.status = "unavailable"
+        result, calls = self._evacuate(["ceph"])
+        assert result.exit_code == 0, result.output
+        assert len(calls) == 2
+
+    def test_source_not_checked(self):
+        # The node ceph is read through goes offline during the last move: its source can't be checked
+        node = self.cluster.find_node("pve-devel-1")
+        moves = []
+
+        def waited(*_args, **_kwargs):
+            moves.append(1)
+            if len(moves) == 2:
+                node.status = NodeStatus.OFFLINE
+            return PVETask(None, UPID, summary={"endtime": 1, "status": "OK"})
+
+        result, calls = self._evacuate(["ceph"], waited=waited)
+        assert result.exit_code == 1
+        assert len(calls) == 2
+        assert self._logged("Node pve-devel-1 is not online, can't check what is left on storage ceph")
+        assert self._logged(
+            "not fully evacuated, source volume(s) of moved disk(s) not checked: 101/scsi0, 102/virtio0"
+        )
+
+    def test_thin_ignore_reserve_without_target_config(self):
+        # nfs is missing from /storage: its preallocation is unknown, its reserve is kept
+        self.storage_configs = [config for config in STORAGE_CONFIGS if config["storage"] != "nfs"]
+        self.cluster.config["storage"]["diskminimum"] = 880 * GIB
+        result, calls = self._evacuate(["ceph", "nfs*", "--thin-ignore-reserve"])
+        assert result.exit_code == 1
+        assert calls == [(101, "scsi0", "nfs", True)]
+        assert self._logged("Storage nfs is not in the storage configuration, its reserve is kept")
 
 
 class OfflineNodeTestcase(StorageEvacuateTestcase):
