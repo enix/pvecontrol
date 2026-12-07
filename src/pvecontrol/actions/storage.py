@@ -8,7 +8,7 @@ import proxmoxer.core
 from humanize import naturalsize
 
 from pvecontrol.models.storage import PVEStorage, StorageShared, COLUMNS
-from pvecontrol.models.vm import vm_selected, COLUMNS as VM_COLUMNS
+from pvecontrol.models.vm import VmStatus, vm_selected, COLUMNS as VM_COLUMNS
 from pvecontrol.models.volume import PVEVolume
 from pvecontrol.models.cluster import PVECluster
 from pvecontrol.cli import ResourceGroup, filter_option
@@ -270,14 +270,19 @@ def _select_vm_disks(vm, disks, volumes, include_unused, keep_source, left):
     moves = []
     for disk in disks:
         volume = volumes.get(_volume_name(disk.volid))
-        # The storage knows the size of its volumes better than the config
-        move = DiskMove(vm, disk, volume.size if volume and volume.size else disk.size)
+        # The full size of the disk, from its config: a storage lists the space a sparse or thin volume uses, which
+        # grows up to that size on the target. The listing is only read for a disk without size, an unused one
+        move = DiskMove(vm, disk, disk.size or (volume.size if volume else 0))
         if disk.unused and not include_unused:
             logging.info("Disk %s of VM %s (%s) is unused, use --include-unused to move it", disk.key, vm.vmid, vm.name)
         # PVE refuses to move a disk of a locked VM (backup, snapshot...)
         elif vm.lock:
             logging.warning("VM %s (%s) is locked (%s), skipping disk %s", vm.vmid, vm.name, vm.lock, disk.key)
             left["locked"].append(move)
+        # PVE refuses to move the TPM state of a running VM: "cannot move TPM state while VM is running"
+        elif disk.key == "tpmstate0" and vm.status == VmStatus.RUNNING:
+            logging.warning("VM %s (%s) is running, stop it to move its TPM state (tpmstate0)", vm.vmid, vm.name)
+            left["tpm_running"].append(move)
         # PVE refuses to delete the source of a disk a snapshot uses
         elif vm.has_snapshots and not keep_source:
             logging.warning("VM %s (%s) has snapshots, use --keep-source to move disk %s", vm.vmid, vm.name, disk.key)
@@ -555,6 +560,7 @@ _LEFT_REASONS = {
     "locked": "disk(s) of locked VM(s)",
     "changed": "disk(s) changed in their VM config since the plan",
     "snapshots": "disk(s) of VM(s) with snapshots, which need --keep-source",
+    "tpm_running": "TPM state(s) of running VM(s), which need the VM stopped",
     "offline": "disk(s) of VM(s) on a node not online",
 }
 

@@ -44,7 +44,7 @@ Added while iterating on the first version:
   `status`, `disk` / `maxdisk`. A shared storage has 1 entry per node it is enabled on, with the same usage. Already
   read by `PVECluster` (`PVEStorage`); `s3` storages have their sizes zeroed.
 - `GET /nodes/{node}/storage/{storage}/content?content=images`: the volumes, with `volid`, `vmid`, `size`
-  (provisioned), `used`. A linked clone volume is listed `local:9000/base-9000-disk-0.qcow2/100/vm-100-disk-0.qcow2`
+  (the virtual size of a qcow2 image, but the file length of a sparse raw file), `used`. A linked clone volume is listed `local:9000/base-9000-disk-0.qcow2/100/vm-100-disk-0.qcow2`
   on a directory storage, the config names it the same way, an LVM storage lists `local-lvm:vm-100-disk-0`.
 - `GET /nodes/{node}/qemu/{vmid}/config`: the disks of the VM. A VM with snapshots has a `parent` key.
 - `GET /storage`: the datacenter storage configuration, needs `Datastore.Audit` on the storages. Holds `sparse`
@@ -66,7 +66,7 @@ Added while iterating on the first version:
 | Stale / orphan contents | `--include-unused` moves the `unusedN` disks, off by default. The volumes no VM config references are only reported with a warning, never moved, and don't fail the command |
 | Source volume | Deleted once copied (`delete=1`); `--keep-source` keeps it as `unusedN` |
 | Local storage scope | A local storage is a different storage on each node under one name: `--node` is mandatory, repeatable. On a shared storage, `--node` restricts to the VMs of those nodes |
-| Space accounting | The provisioned size of the disk (storage listing, else `size=` of the config), never the used size |
+| Space accounting | The full size of the disk, `size=` of its VM config, never the space it uses on the storage, which is not reliable to prevent overcommit (a sparse raw file is listed at its used size). The storage listing only for a disk without `size=` (an unused disk) |
 | Reserve | `storage.diskminimum` in the configuration, in bytes, 10 GiB by default, global and per cluster like `node.memoryminimum`. A target keeps it free |
 | Thin targets | `--thin-ignore-reserve` drops the reserve on thin provisioned targets. When `GET /storage` is refused, the reserve is kept everywhere, with a warning |
 | Storage kind | A target is of the same kind (local / shared) as the source; `--ignore-kind` lifts it. A disk of an HA VM moved from a shared to a local storage is logged with a warning |
@@ -96,8 +96,8 @@ pvecontrol storage evacuate STORAGE [TARGET]... [--node NODE]... [--include-unus
    - on a node not online: left (its config can't be read), with a warning;
    - otherwise each disk of its current config on the storage (`PVEVm.disks`: `ide|sata|scsi|virtio N`, `efidisk0`,
      `tpmstate0`, `unusedN`; CD-ROMs other than cloud-init, empty drives and passed through devices excluded) is:
-     unused without `--include-unused`: skipped (info); VM locked: left; VM with snapshots without `--keep-source`:
-     left; else to move.
+     unused without `--include-unused`: skipped (info); VM locked: left; `tpmstate0` of a running VM: left; VM with
+     snapshots without `--keep-source`: left; else to move.
    - The volumes matched by no disk are reported: no VM, a VM of another node (local storage), or not in the current
      config (snapshot or suspend state, lost volume). Volumes and disks are matched on their name without storage nor
      base image (`_volume_name()`).
@@ -158,6 +158,8 @@ With throwaway VMs on `pve-devel-r1az2-2` (PVE 9), through `storage evacuate` it
 | Template with a linked clone, `pvelvm` (lvmthin) to `local` | Moved, base image deleted: the clone, a thin snapshot, stays valid |
 | Template with a qcow2 linked clone on `local`, template alone to `pvelvm` | Copied, "base volume ... is still in use by linked clones", the base image stays on `local`, no more in any config, yet **TASK OK** |
 | Same, template and clone together | The clone goes first (templates last), its move frees the base image, the template move deletes it: `local` emptied |
+| Running VM (OVMF) with `scsi0`, `efidisk0`, `tpmstate0` on `local` to `pvelvm` | `efidisk0` and `scsi0` moved live; `tpmstate0` accepted by the API, then the task fails: "storage migration failed: cannot move TPM state while VM is running" |
+| Same VM stopped | `tpmstate0` moved, source deleted |
 
 So templates are moved like the other VMs, last; a final listing of the source reports the volumes left behind a
 `TASK OK`. Also seen:
@@ -168,10 +170,12 @@ So templates are moved like the other VMs, last; a final listing of the source r
 - A `dir` storage is detected as thin provisioned (`--thin-ignore-reserve`). A qcow2 disk moved to lvmthin becomes
   raw, and stays raw when moved back to a `dir` storage.
 - With `--node`, a target storage of another node is no more warned about.
+- The TPM state, a raw file on `local`, was listed at 8.5 then 16.5 KiB, its config saying `size=4M`, and took 4 MiB
+  on lvmthin: the space of a disk is taken from its config since. The TPM state of a running VM is skipped at plan
+  time since.
 
 ## Still to check
 
-- `move_disk` of a `tpmstate0` while the VM runs: an API refusal is expected to be logged as a failed move.
 - `move_disk` of a cloud-init drive.
 - The `delete` refusal on a VM with snapshots, to confirm the `parent` approximation.
 - `GET /storage` with a token holding only the pvecontrol minimal privileges.

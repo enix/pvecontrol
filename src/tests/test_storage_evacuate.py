@@ -507,6 +507,32 @@ class SharedStorageTestcase(StorageEvacuateTestcase):
         assert calls == []
 
 
+class DiskSelectionTestcase(StorageEvacuateTestcase):
+    """The size and the disks Proxmox can't move"""
+
+    def test_size_from_config(self):
+        # The storage lists the space a sparse volume uses: the disk takes its full size on the target
+        ceph = self.storages_contents["pve-devel-1"]["ceph"]
+        ceph[0] = {**ceph[0], "size": 16 * 1024}
+        result, _ = self._evacuate(["ceph", "--dry-run"])
+        assert result.exit_code == 0
+        assert "Moving disk scsi0 (ceph:vm-101-disk-0, 20.0 GiB) of VM 101" in result.output
+
+    def test_tpm_state_of_running_vm(self):
+        # pylint: disable=protected-access
+        tpmstate = {"tpmstate0": "ceph:vm-{}-disk-1,size=4M,version=v2.0"}
+        self.cluster.get_vm(101)._config = {**VM_CONFIGS[101], "tpmstate0": tpmstate["tpmstate0"].format(101)}
+        self.cluster.get_vm(102)._config = {**VM_CONFIGS[102], "tpmstate0": tpmstate["tpmstate0"].format(102)}
+        result, calls = self._evacuate(["ceph"])
+        assert result.exit_code == 1
+        # VM 101 is stopped, VM 102 runs: Proxmox refuses to move its TPM state
+        assert [call[:2] for call in calls] == [(101, "scsi0"), (101, "tpmstate0"), (102, "virtio0")]
+        assert self._logged("VM 102 (vm-102) is running, stop it to move its TPM state (tpmstate0)")
+        assert self._logged(
+            "not fully evacuated, TPM state(s) of running VM(s), which need the VM stopped: 102/tpmstate0"
+        )
+
+
 class SharedStorageChangesTestcase(StorageEvacuateTestcase):
     """What changes between the plan and the moves, or during them"""
 
