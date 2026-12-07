@@ -152,6 +152,9 @@ def _migrate_plan(proxmox, srcnode, plan, left, dry_run, online, follow, wait):
         logging.debug("Migration UPID: %s", upid)
         proxmox.refresh()
         task = print_task(proxmox, upid, follow, wait)
+        if follow or wait:
+            # The source node may have gone offline during the migration: read its status again before calling it
+            proxmox.refresh()
         # Without --follow or --wait the task is usually still running and its result is unknown
         if task.failed():
             failed.append(vm)
