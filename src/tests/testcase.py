@@ -17,6 +17,16 @@ from pvecontrol import pvecontrol
 from pvecontrol.models.cluster import PVECluster
 
 
+def fake_current_lock(locks=None):
+    """PVEVm.current_lock() reading the lock of each VM from locks, by vmid"""
+
+    def current_lock(vm):
+        vm.lock = (locks or {}).get(vm.vmid, "")
+        return vm.lock
+
+    return current_lock
+
+
 class PVEEmptyClusterTestcase(unittest.TestCase):
     """mock_auth + base routes only. Cluster is built with no nodes / vms / etc."""
 
