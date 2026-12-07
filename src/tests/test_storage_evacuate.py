@@ -78,6 +78,10 @@ STORAGE_CONFIGS = [
 ]
 
 
+# The formats of the VM disk images of each storage plugin, as nodes/{node}/storage?format=1 gives them
+PLUGIN_FORMATS = {"nfs": ["raw", "qcow2", "vmdk"], "dir": ["raw", "qcow2", "vmdk", "subvol"]}
+
+
 def storage_resource(name, node, shared, plugintype, maxdisk, disk, content="images,rootdir"):
     resource = fake_storage_resource(name, node["status"]["name"], shared=shared, plugin_type=plugintype)
     resource.update({"maxdisk": maxdisk, "disk": disk, "content": content})
@@ -119,6 +123,8 @@ class StorageEvacuateTestcase(PVEControlTestcase):
             contents.update(shared)
 
     storage_configs = STORAGE_CONFIGS
+    # The nodes whose storage formats can't be read
+    formats_unavailable = ()
     # /access/permissions, None when it can't be read
     permissions = {"/": {"VM.Config.Disk": 1, "Datastore.AllocateSpace": 1}}
     # The (node, storage) pairs whose content can't be read
@@ -140,6 +146,17 @@ class StorageEvacuateTestcase(PVEControlTestcase):
         else:
             self.responses_get("/api2/json/access/permissions", data=self.permissions)
         online = {n["status"]["name"] for n in self.nodes if n["status"]["online"]}
+        for node in online:
+            url = f"https://host:8006/api2/json/nodes/{node}/storage"
+            if node in self.formats_unavailable:
+                rsps.get(url, status=500, json={"data": None})
+                continue
+            storages = []
+            for resource in self.storage_resources:
+                if resource["node"] == node:
+                    formats = PLUGIN_FORMATS.get(resource["plugintype"], ["raw"])
+                    storages.append({"storage": resource["storage"], "format": [dict.fromkeys(formats, 1), "raw"]})
+            rsps.get(url, json={"data": storages})
         for resource in self.storage_resources:
             if (resource["node"], resource["storage"]) in self.unavailable:
                 # As Proxmox answers for a storage it can't activate on the node
@@ -427,31 +444,6 @@ class SharedStorageTestcase(StorageEvacuateTestcase):
         assert calls == [(101, "scsi0", "nfs", True)]
         assert self._logged("Can't read the storage configuration, the reserve is kept on every target")
 
-    def test_format(self):
-        result, calls = self._evacuate(["ceph", "--format", "qcow2"])
-        assert result.exit_code == 0, result.output
-        assert calls == [(101, "scsi0", "nfs", True), (102, "virtio0", "nfs", True)]
-        assert self.formats == {101: "qcow2", 102: "qcow2"}
-        assert "from ceph to nfs as qcow2" in result.output
-        # Without --format, Proxmox picks the format
-        self._evacuate(["ceph"])
-        assert self.formats == {101: None, 102: None}
-
-    def test_format_not_stored_by_target(self):
-        # local-lvm (lvmthin) and local-zfs store raw disks only
-        result, calls = self._evacuate(["ceph", "--ignore-kind", "--format", "qcow2", "local-*", "nfs2"])
-        assert result.exit_code == 0, result.output
-        assert {storage for _, _, storage, _ in calls} == {"nfs2"}
-        assert self._logged("Target storage local-lvm on node pve-devel-1 does not store qcow2 disks")
-        assert self._logged("Target storage local-zfs on node pve-devel-2 does not store qcow2 disks")
-
-    def test_format_without_storage_config(self):
-        self.storage_configs = None
-        result, calls = self._evacuate(["ceph", "--format", "vmdk"])
-        assert result.exit_code == 0, result.output
-        assert len(calls) == 2
-        assert self._logged("Can't read the storage configuration, the LVM storages are taken as storing raw disks")
-
     def test_node_option(self):
         result, calls = self._evacuate(["ceph", "--node", "pve-devel-1"])
         assert result.exit_code == 0
@@ -565,6 +557,37 @@ class DiskSelectionTestcase(StorageEvacuateTestcase):
         assert self._logged(
             "not fully evacuated, TPM state(s) of running VM(s), which need the VM stopped: 102/tpmstate0"
         )
+
+
+class FormatTestcase(StorageEvacuateTestcase):
+    """--format: only the targets storing the format are used"""
+
+    def test_format(self):
+        result, calls = self._evacuate(["ceph", "--format", "qcow2"])
+        assert result.exit_code == 0, result.output
+        assert calls == [(101, "scsi0", "nfs", True), (102, "virtio0", "nfs", True)]
+        assert self.formats == {101: "qcow2", 102: "qcow2"}
+        assert "from ceph to nfs as qcow2" in result.output
+        # Without --format, Proxmox picks the format
+        self._evacuate(["ceph"])
+        assert self.formats == {101: None, 102: None}
+
+    def test_format_not_stored_by_target(self):
+        # local-lvm (lvmthin) and local-zfs store raw disks only
+        result, calls = self._evacuate(["ceph", "--ignore-kind", "--format", "qcow2", "local-*", "nfs2"])
+        assert result.exit_code == 0, result.output
+        assert {storage for _, _, storage, _ in calls} == {"nfs2"}
+        assert self._logged("Target storage local-lvm on node pve-devel-1 does not store qcow2 disks")
+        assert self._logged("Target storage local-zfs on node pve-devel-2 does not store qcow2 disks")
+
+    def test_format_unreadable(self):
+        # VM 102 is on pve-devel-2: no target with a known format there
+        self.formats_unavailable = ("pve-devel-2",)
+        result, calls = self._evacuate(["ceph", "--format", "vmdk", "nfs"])
+        assert result.exit_code == 1
+        assert calls == [(101, "scsi0", "nfs", True)]
+        assert self._logged("Can't read the disk formats of the storages of node pve-devel-2")
+        assert self._logged("Target storage nfs on node pve-devel-2 has unknown disk formats")
 
 
 class PrivilegesTestcase(StorageEvacuateTestcase):
@@ -738,14 +761,28 @@ class VmDiskTestcase(PVEControlTestcase):
         assert thin("dir") and thin("nfs", preallocation="metadata") and thin("cifs", preallocation="off")
         assert not thin("nfs", preallocation="full") and not thin("dir", preallocation="falloc")
 
-    def test_image_formats(self):
-        def formats(plugintype, **config):
-            return PVEStorage(None, plugintype=plugintype).image_formats(config)
-
-        assert formats("dir") == formats("nfs") == {"raw", "qcow2", "vmdk"}
-        assert formats("lvmthin") == formats("rbd") == formats("zfspool") == formats("btrfs") == {"raw"}
-        assert formats("lvm") == {"raw"}
-        assert formats("lvm", **{"snapshot-as-volume-chain": 1}) == {"raw", "qcow2"}
+    @responses.activate
+    def test_storage_formats(self):
+        responses.get(
+            "https://host:8006/api2/json/nodes/pve-devel-1/storage",
+            json={
+                "data": [
+                    {"storage": "local", "format": [{"raw": 1, "qcow2": 1, "vmdk": 1}, "raw"]},
+                    {
+                        "storage": "pvelvm",
+                        "format": [{"raw": 1}, "raw"],
+                        "formats": {"default": "raw", "supported": ["raw"]},
+                    },
+                    {"storage": "nothing"},
+                ]
+            },
+        )
+        assert self.cluster.storage_formats("pve-devel-1") == {
+            "local": {"raw", "qcow2", "vmdk"},
+            "pvelvm": {"raw"},
+            "nothing": set(),
+        }
+        assert parse_qs(responses.calls[0].request.url.split("?", 1)[1]) == {"format": ["1"]}
 
     def test_parse_size(self):
         assert parse_size("10G") == 10 * GIB

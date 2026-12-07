@@ -384,19 +384,15 @@ def _find_targets(proxmox, name, shared, patterns, nodes, allowed, disk_format=N
                 logging.warning("No storage match the pattern %s, skipping", pattern)
             selected += matching
         candidates = selected
-    configs = _format_configs(proxmox) if disk_format else {}
+    formats = _target_formats(proxmox, candidates) if disk_format else {}
     targets = []
     explicit = bool(patterns)
     for storage in {(s.node, s.storage): s for s in candidates}.values():
         reason = _not_a_target(storage, shared)
         if reason is None and not allowed(f"/storage/{storage.storage}", "Datastore.AllocateSpace"):
             reason = "needs the Datastore.AllocateSpace privilege"
-        if (
-            reason is None
-            and disk_format
-            and disk_format not in storage.image_formats(configs.get(storage.storage, {}))
-        ):
-            reason = f"does not store {disk_format} disks"
+        if reason is None and disk_format:
+            reason = _format_reason(formats, storage, disk_format)
         if reason is None:
             targets.append(storage)
         elif explicit:
@@ -410,13 +406,30 @@ def _find_targets(proxmox, name, shared, patterns, nodes, allowed, disk_format=N
     return targets
 
 
-def _format_configs(proxmox):
-    """The configuration of the storages, which tells the formats an LVM storage stores, empty when it can't be read"""
-    try:
-        return proxmox.storage_configs
-    except proxmoxer.core.ResourceException as e:
-        logging.warning("Can't read the storage configuration, the LVM storages are taken as storing raw disks: %s", e)
-        return {}
+def _target_formats(proxmox, storages):
+    """The formats of the VM disk images each storage stores, by node then by storage name, None for a node they can't
+    be read on: Proxmox moves a disk to a format its target doesn't store in the default format of the target"""
+    formats = {}
+    for node in sorted({storage.node for storage in storages}):
+        try:
+            formats[node] = proxmox.storage_formats(node)
+        except proxmoxer.core.ResourceException as e:
+            logging.warning("Can't read the disk formats of the storages of node %s: %s", node, e)
+            formats[node] = None
+    logging.debug("Disk formats of the target storages: %s", formats)
+    return formats
+
+
+def _format_reason(formats, storage, disk_format):
+    """Why a storage can't receive disks in disk_format, None if it can"""
+    node_formats = formats.get(storage.node)
+    if node_formats is None:
+        return "has unknown disk formats"
+    if storage.storage not in node_formats:
+        return "is not listed on its node, its disk formats are unknown"
+    if disk_format not in node_formats[storage.storage]:
+        return f"does not store {disk_format} disks"
+    return None
 
 
 def _not_a_target(storage, shared):

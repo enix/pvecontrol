@@ -425,6 +425,16 @@ class PVECluster:
                 return bool(permissions[path].get(privilege))
         return False
 
+    def storage_formats(self, node):
+        """The formats of the VM disk images each storage of a node stores, by storage name, as Proxmox computes them
+        from the storage plugin and its config (an LVM storage stores qcow2 with snapshot-as-volume-chain). Not cached.
+
+        Only the storages the user holds Datastore.Audit or Datastore.AllocateSpace on are listed.
+        """
+        return {
+            storage["storage"]: _supported_formats(storage) for storage in self.api.nodes(node).storage.get(format=1)
+        }
+
     @property
     def backup_jobs(self):
         if self._backup_jobs is None:
@@ -433,6 +443,16 @@ class PVECluster:
                 logging.debug("New backup job: %s", (str(backup_job)))
                 self._backup_jobs.append(PVEBackupJob.from_api(backup_job))
         return self._backup_jobs
+
+
+def _supported_formats(storage):
+    """The formats of a storage of nodes/{node}/storage?format=1: {"default": "raw", "supported": ["raw"]} in formats,
+    [{"raw": 1}, "raw"] in format, the older form"""
+    if storage.get("formats"):
+        return set(storage["formats"].get("supported", []))
+    if storage.get("format"):
+        return set(storage["format"][0])
+    return set()
 
 
 def _connection_error_message(host, timeout, auth, error):
