@@ -61,8 +61,9 @@ Without any `VMID` nor `--filter`, the command fails with a usage error: no impl
 
 ### Targets
 
-The same logic as the `TARGET` arguments of `node evacuate` (`_find_targets()`), given here with `--target` (`-t`)
-since the arguments are the VMIDs:
+The same logic as the targets of `node evacuate` (`find_targets()`), given with the same `--target` (`-t`) option:
+`node evacuate` took them as arguments, `NODE [TARGET]...`; it takes `--target` too since the arguments of
+`vm migrate` are the VMIDs (decided on 2026-12-08, the positional targets are dropped).
 
 - `--target` is optional and repeatable, and takes a glob pattern: `-t pve-2`, `-t 'pve-*' -t gpu-1`. A pattern that
   matches no node is skipped with a warning.
