@@ -284,7 +284,7 @@ class EvacuateLockedVmTestcase(EvacuateBaseTestcase):
         # What the cluster status says, refresh() reads it
         status = {"pve-devel-1": NodeStatus.ONLINE}
 
-        def node_goes_offline(*_args):
+        def node_goes_offline(*_args, **_kwargs):
             status["pve-devel-1"] = NodeStatus.OFFLINE
             return PVETask(None, UPID, summary={"endtime": 1, "status": "OK"})
 

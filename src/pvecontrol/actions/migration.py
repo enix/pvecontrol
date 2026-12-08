@@ -84,8 +84,6 @@ def find_targets(proxmox, patterns, srcnode=None):
     return targets
 
 
-# Each check is a reason to leave a VM out, they read best in a row
-# pylint: disable-next=too-many-arguments,too-many-positional-arguments
 def select_vms(proxmox, vms, filters, excludes, no_skip_stopped, online, named=()):
     """The VMs to migrate among vms, and the VMs left out by reason. A stopped VM in named, the VMIDs given by the
     user, is skipped with a warning rather than silently"""
@@ -204,7 +202,6 @@ def print_plan(plan):
         print(f"Migrating VM {vm.vmid} ({vm.name}) from {vm.node} to {dest.node}")
 
 
-# pylint: disable-next=too-many-arguments,too-many-positional-arguments
 def migrate_plan(proxmox, plan, left, dry_run, online, follow, wait):
     """Migrate the VMs of the plan, return the failed ones: one failure doesn't stop the others. The VMs of a source
     node that is not online anymore are left out. A dry run reads the lock and runs the Proxmox precheck"""
@@ -248,12 +245,13 @@ def migrate_plan(proxmox, plan, left, dry_run, online, follow, wait):
             continue
         logging.debug("Migration UPID: %s", upid)
         proxmox.refresh()
-        task = print_task(proxmox, upid, follow, wait)
+        # A task lost, or a migration the HA manager didn't start, fails this VM only: the next ones go on
+        task = print_task(proxmox, upid, follow, wait, exit_if_lost=False)
         if follow or wait:
             # The source node may have gone offline during the migration: read its status again before calling it
             proxmox.refresh()
         # Without --follow or --wait the task is usually still running and its result is unknown
-        if task.failed():
+        if task is None or task.failed() or ((follow or wait) and task.unknown()):
             failed.append(vm)
     return failed
 

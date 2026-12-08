@@ -43,19 +43,26 @@ class VmMigrateBaseTestcase(PVEMigrationTestcase):
     log = ()
 
     # pylint: disable-next=too-many-arguments
-    def _migrate(self, args, confirmation="yes", task_exitstatus="OK", locks=None, migrate_errors=None, refresh=None):
-        """Run vm migrate, return its result and the target, online and dry run of each migration, by vmid"""
+    # Set by _migrate(): the print_task() mock
+    print_task = None
+
+    def _migrate(
+        self, args, confirmation="yes", task_exitstatus="OK", locks=None, migrate_errors=None, refresh=None, tasks=None
+    ):
+        """Run vm migrate, return its result and the target, online and dry run of each migration, by vmid. tasks are
+        the tasks print_task() returns, one per migration, a finished one with task_exitstatus by default"""
         task = PVETask(None, UPID, summary={"endtime": 1, "status": task_exitstatus})
         with (
             patch("pvecontrol.actions.vm.PVECluster.create_from_config", return_value=self.cluster),
             patch.object(self.cluster, "refresh", side_effect=refresh),
-            patch("pvecontrol.actions.migration.print_task", return_value=task),
+            patch("pvecontrol.actions.migration.print_task", return_value=task, side_effect=tasks) as print_task,
             patch.object(PVEVm, "current_lock", autospec=True, side_effect=fake_current_lock(locks)),
             patch.object(PVEVm, "migrate", autospec=True, side_effect=fake_migrate(migrate_errors)) as migrate,
             self.assertLogs(level="DEBUG") as logs,
         ):
             result = CliRunner().invoke(pvecontrol, ["-c", "name", "vm", "migrate", *args], input=f"{confirmation}\n")
         self.log = [record.getMessage() for record in logs.records if record.levelno >= logging.INFO]
+        self.print_task = print_task
         calls = {
             call.args[0].vmid: (*call.args[1:], call.kwargs.get("dry_run", False)) for call in migrate.call_args_list
         }
@@ -269,6 +276,30 @@ class VmMigrateExecutionTestcase(VmMigrateBaseTestcase):
         assert result.exit_code == 1
         assert self._logged("Migration failed for VM(s): 100")
 
+    def test_lost_task_does_not_stop_the_others(self):
+        # The node of VM 100 can't be reached anymore while its migration is waited for: VM 102 of another node goes on
+        lost = PVETask(None, UPID, summary={}, node_online=False)
+        done = PVETask(None, UPID, summary={"endtime": 1, "status": "OK"})
+        result, calls = self._migrate(["100", "102", "-t", "pve-devel-3", "--online", "--wait"], tasks=[lost, done])
+        assert result.exit_code == 1
+        assert list(calls) == [100, 102]
+        assert all(call.kwargs["exit_if_lost"] is False for call in self.print_task.call_args_list)
+        assert self._logged("Migration failed for VM(s): 100")
+
+    def test_ha_migration_not_started_does_not_stop_the_others(self):
+        # print_task() returns None when the HA manager didn't start the migration of VM 100
+        done = PVETask(None, UPID, summary={"endtime": 1, "status": "OK"})
+        result, calls = self._migrate(["100", "102", "-t", "pve-devel-3", "--online", "--wait"], tasks=[None, done])
+        assert result.exit_code == 1
+        assert list(calls) == [100, 102]
+        assert self._logged("Migration failed for VM(s): 100")
+
+    def test_unknown_task_without_wait_is_not_a_failure(self):
+        # Without --wait or --follow, the result of a migration is not checked
+        lost = PVETask(None, UPID, summary={}, node_online=False)
+        result, _ = self._migrate(["100", "-t", "pve-devel-3", "--online"], tasks=[lost])
+        assert result.exit_code == 0, result.output
+
     def test_source_node_goes_offline(self):
         def node_goes_offline():
             self.cluster.find_node("pve-devel-1").status = NodeStatus.OFFLINE
@@ -388,7 +419,7 @@ class VmMigrateApiTestcase(VmMigrateBaseTestcase):
         assert "target=pve-devel-2" in migration.body
         assert "online=1" in migration.body
         assert "with-local-disks" not in migration.body
-        mock_print_task.assert_called_once_with(self.cluster, UPID, False, False)
+        mock_print_task.assert_called_once_with(self.cluster, UPID, False, False, exit_if_lost=False)
 
     @responses.activate
     def test_migrate_with_local_disks(self):
