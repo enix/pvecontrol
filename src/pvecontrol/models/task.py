@@ -110,6 +110,8 @@ class PVETask(PVETaskData):
             # The node can't be reached, the task may still be running there
             if node_unreachable(e):
                 self.runningstatus = TaskRunningStatus.UNKNOWN
+            else:
+                self.runningstatus = TaskRunningStatus.VANISHED
         else:
             self.runningstatus = TaskRunningStatus[status.get("status", "stopped").upper()]
             self.endtime = status.get("endtime", 0)

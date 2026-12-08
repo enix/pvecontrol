@@ -275,6 +275,23 @@ class TaskNodeLostTestcase(unittest.TestCase):
             task.refresh()
             assert task.unknown(), error
 
+    def test_refresh_marks_task_vanished(self):
+        # The node answers, but the status file of the task is gone: the task won't be seen running again
+        task = self._task(status_error=ResourceException(500, "Internal Server Error", "no such task"))
+        task.refresh()
+        assert task.vanished()
+
+    def test_wait_ends_on_vanished_task(self):
+        for options in [{"wait": True}, {"follow": True}]:
+            task = self._task(status_error=ResourceException(500, "Internal Server Error", "no such task"))
+            proxmox = MagicMock()
+            proxmox.get_task.return_value = task
+            proxmox.is_node_online.return_value = True
+            with patch("pvecontrol.utils.time.sleep"), contextlib.redirect_stdout(io.StringIO()):
+                assert print_task(proxmox, UPID_ONLINE, **options).vanished(), options
+            # Only the log read before the wait: the log of a vanished task is not asked for
+            assert task.log_get.call_count == 1, options
+
     def test_log_failure_keeps_status(self):
         task = self._task(log_side_effect=NO_ROUTE)
         with self.assertLogs(level="WARNING") as logs:
