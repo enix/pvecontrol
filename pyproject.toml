@@ -66,16 +66,7 @@ filterwarnings = ["error::DeprecationWarning"]
 
 [tool.black]
 line-length = 120
-exclude = '''
-/(
-    .git
-    .tox
-    .nox
-    .venv
-    build
-    dist
-)/
-'''
+extend-exclude = '/(\.env|\.claude)/'
 
 [tool.pylint.'MESSAGES CONTROL']
 max-line-length = 150
