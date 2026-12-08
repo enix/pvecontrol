@@ -437,10 +437,10 @@ privilege separated token will fail whatever permissions it is granted.
 
 ### node evacuate
 
-`node evacuate NODE [TARGET]...` drains a node: it migrates its VMs to other nodes, for instance before a maintenance.
+`node evacuate NODE [--target NODE]...` drains a node: it migrates its VMs to other nodes, for instance before a maintenance.
 
 ```shell
-$ pvecontrol node evacuate pve-node-1 'pve-node-*' --online --dry-run
+$ pvecontrol node evacuate pve-node-1 --target 'pve-node-*' --online --dry-run
 INFO:root:Proxmox cluster: my-test-cluster
 WARNING:root:Target node pve-node-1 is the same as source node, skipping
 Migrating VM 1001 (vm-a) from pve-node-1 to pve-node-3
@@ -458,7 +458,7 @@ How it works:
 - **`--online`**: Proxmox refuses to migrate a running VM offline, so running VMs are only migrated with `--online` (live migration). Without it they are skipped with a warning, and the node is not fully evacuated.
 - **Locked VMs**: Proxmox refuses to migrate a locked VM (a running backup, a snapshot, ...) with a bare HTTP 500. A VM locked when the cluster is read is skipped with a warning naming the lock and takes no room on the targets. The lock is read again from the node right before each migration: a backup job may start during a long evacuation, the VM it locked is then skipped too. Either way the node is not fully evacuated.
 - **Source node going offline**: the cluster status is read again after each migration; when the source node is not online anymore, no other VM is migrated and the VMs not migrated yet are reported as left on the node. Run the command again once the backup is over; `vm unlock` is not meant for a lock held by a running operation.
-- **Targets**: by default, every other online node of the cluster. Targets can be given as node names or glob patterns (`'pve-node-*'`, quote them for your shell); the source node, nodes that are not online and nodes the HA manager can't place resources on (an `ha_state` of `maintenance_requested`, `maintenance`, `unknown`, `fence` or `gone`, see [Listing resources](#listing-resources)) are skipped with a warning.
+- **Targets**: by default, every other online node of the cluster. Targets can be given with `--target` (`-t`, repeatable, as in `vm migrate`) as node names or glob patterns (`'pve-node-*'`, quote them for your shell); the source node, nodes that are not online and nodes the HA manager can't place resources on (an `ha_state` of `maintenance_requested`, `maintenance`, `unknown`, `fence` or `gone`, see [Listing resources](#listing-resources)) are skipped with a warning.
 - **Placement**: greedy, VM after VM in the order Proxmox lists them, each VM going to the first target where it fits (targets are tried in no particular order). A VM fits when, with the VMs already placed there, the target keeps `memoryminimum` of memory free and stays within `cpufactor` times its CPUs (see [Advanced configuration options](#advanced-configuration-options)). A VM that fits nowhere is skipped with a warning.
 - **Confirmation**: the planned migrations are displayed, then confirmation is always asked, unless `--force`. Declining it exits with code 1.
 - **`--dry-run`**: the plan is computed and displayed (and the confirmation asked), then for each VM the lock is read again and the Proxmox migration precheck runs (it reports a local device or a storage missing on the target, for instance), but no migration is started. A VM refused by the precheck makes the command fail.

@@ -16,7 +16,7 @@ from pvecontrol.actions.ha import (
 )
 from pvecontrol.models.node import NodeHaState, NodeStatus
 from pvecontrol.models.vm import COLUMNS as VM_COLUMNS
-from pvecontrol.cli import ResourceGroup, migration_related_command, vm_selection_options
+from pvecontrol.cli import ResourceGroup, migration_related_command, target_option, vm_selection_options
 from pvecontrol.models.node import COLUMNS
 from pvecontrol.models.cluster import PVECluster
 
@@ -34,7 +34,7 @@ def root():
 
 @root.command()
 @click.argument("node", required=True)
-@click.argument("target", nargs=-1)
+@target_option
 @migration_related_command
 @vm_selection_options(VM_COLUMNS)
 @click.option(
@@ -53,7 +53,10 @@ def root():
 )
 @click.pass_context
 def evacuate(ctx, node, target, ha_maintenance, timeout, **options):
-    """Evacuate a node by migrating all it's VM out to one or multiple target nodes"""
+    """Evacuate a node by migrating all it's VM out to one or multiple target nodes
+
+    The VMs are placed on the targets with enough room for them, as vm migrate does.
+    """
     options = SimpleNamespace(**options)
     proxmox = PVECluster.create_from_config(ctx.obj["args"].cluster)
     srcnode = _source_node(proxmox, node)

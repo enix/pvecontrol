@@ -9,7 +9,7 @@ import proxmoxer.core
 from pvecontrol.actions import migration
 from pvecontrol.utils import confirm, exit_if_task_failed, print_task
 from pvecontrol.cli import ResourceGroup, VmidRangeType, task_related_command, vm_selection_options
-from pvecontrol.cli import migration_related_command
+from pvecontrol.cli import migration_related_command, target_option
 from pvecontrol.models.vm import PVEVm, VmStatus, COLUMNS
 from pvecontrol.models.cluster import PVECluster
 
@@ -27,18 +27,11 @@ def root():
 
 @root.command()
 @click.argument("vmids", metavar="[VMID|FIRST-LAST]...", nargs=-1, type=VmidRangeType())
-@click.option(
-    "-t",
-    "--target",
-    "targets",
-    metavar="NODE",
-    multiple=True,
-    help="Target node, a glob pattern (can be set multiple times, every online node by default)",
-)
+@target_option
 @migration_related_command
 @vm_selection_options(COLUMNS)
 @click.pass_context
-def migrate(ctx, vmids, targets, **options):
+def migrate(ctx, vmids, target, **options):
     """Migrate VMs to one or multiple target nodes
 
     The VMs are given by VMID, by inclusive range of VMIDs FIRST-LAST, and by --filter, and they are placed on the
@@ -51,7 +44,7 @@ def migrate(ctx, vmids, targets, **options):
     proxmox = PVECluster.create_from_config(ctx.obj["args"].cluster)
     logging.debug("ARGS: %s", ctx.obj["args"])
     vms = _vms_given(proxmox, vmids)
-    targets = migration.find_targets(proxmox, targets)
+    targets = migration.find_targets(proxmox, target)
     named = {first for first, last in vmids if last is None}
     migration.migrate_vms(proxmox, vms, targets, options, "VM(s) not migrated", named)
 

@@ -92,7 +92,7 @@ class EvacuateTestcase(EvacuateBaseTestcase):
 
     def test_no_target_available(self):
         with self.assertLogs("root", level="WARNING") as log:
-            result, calls = self._evacuate(["pve-devel-1", "pve-devel-1", "--online"])
+            result, calls = self._evacuate(["pve-devel-1", "-t", "pve-devel-1", "--online"])
         assert result.exit_code == 1
         assert calls == {}
         assert any("No target node available" in msg for msg in log.output)
@@ -101,7 +101,7 @@ class EvacuateTestcase(EvacuateBaseTestcase):
     def test_empty_node_without_target(self):
         # pve-devel-3 hosts no VM: there is nothing to evacuate, whatever the targets
         with self.assertLogs("root", level="INFO") as log:
-            result, calls = self._evacuate(["pve-devel-3", "pve-devel-3"])
+            result, calls = self._evacuate(["pve-devel-3", "--target", "pve-devel-3"])
         assert result.exit_code == 0
         assert calls == {}
         assert any("No VM to migrate" in msg for msg in log.output)
@@ -111,6 +111,20 @@ class EvacuateTestcase(EvacuateBaseTestcase):
         assert result.exit_code == 0
         assert list(calls) == [100]
         assert calls[100][1] is True
+
+    def test_targets(self):
+        # The first target given with room takes the VM, a pattern that matches no node is skipped
+        with self.assertLogs("root", level="WARNING") as log:
+            result, calls = self._evacuate(["pve-devel-1", "-t", "pve-devel-3", "--target", "nope", "--online"])
+        assert result.exit_code == 0
+        assert calls == {100: ("pve-devel-3", True, False)}
+        assert any("No node match the pattern nope, skipping" in msg for msg in log.output)
+
+    def test_positional_target_refused(self):
+        result, calls = self._evacuate(["pve-devel-1", "pve-devel-3", "--online"])
+        assert result.exit_code == 2
+        assert "Got unexpected extra argument (pve-devel-3)" in result.output
+        assert calls == {}
 
     def test_running_vm_skipped_without_online(self):
         with self.assertLogs("root", level="WARNING") as log:
@@ -303,7 +317,7 @@ class EvacuateHaMaintenanceTestcase(EvacuateBaseTestcase):
 
     def test_explicit_maintenance_target_skipped(self):
         with self.assertLogs("root", level="WARNING") as log:
-            result, calls = self._evacuate(["pve-devel-1", "pve-devel-*", "--online"])
+            result, calls = self._evacuate(["pve-devel-1", "-t", "pve-devel-*", "--online"])
         assert result.exit_code == 1
         assert calls == {}
         assert any("Target node pve-devel-2 is in HA state maintenance, skipping" in msg for msg in log.output)
