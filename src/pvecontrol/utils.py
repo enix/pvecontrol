@@ -243,17 +243,20 @@ def _ha_migration_upid(proxmox, upid):
     return None
 
 
-def _follow_ha_migration(proxmox, task, follow, wait):
+def _follow_ha_migration(proxmox, task, follow, wait, exit_if_lost):
     """A VM managed by HA is not migrated by a hamigrate task: it only asks the HA manager to do it in a task of its own.
-    Return the task that actually migrated the VM, the given task otherwise."""
+    Return the task that actually migrated the VM, the given task otherwise. When the HA manager didn't start it, exit 1,
+    or return None if exit_if_lost is False."""
     if task.type != "hamigrate" or not exitstatus_ok(task.exitstatus) or not (follow or wait):
         return task
     ha_upid = _ha_migration_upid(proxmox, task.upid)
     if ha_upid is None:
         logging.error("The HA manager didn't start the migration requested by %s", task.upid)
-        sys.exit(1)
+        if exit_if_lost:
+            sys.exit(1)
+        return None
     logging.info("Following the migration run by the HA manager: %s", ha_upid)
-    ha_task = print_task(proxmox, ha_upid, follow, wait)
+    ha_task = print_task(proxmox, ha_upid, follow, wait, exit_if_lost)
     _wait_ha_settled(proxmox, f"vm:{Tasks.decode_upid(task.upid)['id']}")
     return ha_task
 
@@ -311,7 +314,8 @@ def _wait_end(task):
 
 def print_task(proxmox, upid, follow=False, wait=False, exit_if_lost=True):
     """Print a task, follow its log or wait for its end. A task whose node can't be reached makes it exit 1, unless
-    exit_if_lost is False: the task is then returned with the UNKNOWN status, for the caller to go on"""
+    exit_if_lost is False: the task is then returned with the UNKNOWN status, for the caller to go on. So does a VM
+    migration the HA manager didn't start, None is then returned"""
     task = _get_task(proxmox, upid)
     # Vanished tasks don't have any more information available in the API, and the log is read from the node
     if task.vanished() or task.unknown() or not proxmox.is_node_online(task.node):
@@ -339,7 +343,7 @@ def print_task(proxmox, upid, follow=False, wait=False, exit_if_lost=True):
         if exit_if_lost:
             sys.exit(1)
         return task
-    return _follow_ha_migration(proxmox, task, follow, wait)
+    return _follow_ha_migration(proxmox, task, follow, wait, exit_if_lost)
 
 
 def exit_if_task_failed(task, follow=False, wait=False):

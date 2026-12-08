@@ -102,3 +102,10 @@ class HaMigrationTestcase(unittest.TestCase):
                 self._print_task(wait=True)
         assert exit_info.exception.code == 1
         assert f"didn't start the migration requested by {UPID_HAMIGRATE}" in "\n".join(logs.output)
+
+    def test_ha_manager_never_starts_the_migration_without_exit(self):
+        # The migration commands go on with the next VM
+        with patch("pvecontrol.utils.HA_MIGRATION_START_TIMEOUT", 0), self.assertLogs(level="ERROR") as logs:
+            _, task = self._print_task(wait=True, exit_if_lost=False)
+        assert task is None
+        assert f"didn't start the migration requested by {UPID_HAMIGRATE}" in "\n".join(logs.output)
