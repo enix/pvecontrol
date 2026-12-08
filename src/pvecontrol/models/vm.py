@@ -122,6 +122,21 @@ class PVEVm(PVEVmData):
         return "parent" in self.config
 
     @property
+    def storages(self):
+        """The names of the storages the volumes of the VM config are on, sorted: disks, unused disks, cloud-init
+        drive, CD-ROM images and the state of a hibernated VM. The VM can only run on a node where they are all
+        available"""
+        names = set()
+        for key, value in self.config.items():
+            if not (DISK_KEY.fullmatch(key) or key == "vmstate"):
+                continue
+            volid = str(value).split(",", 1)[0]
+            # "none" (an empty drive), "cdrom" (the host drive) and /dev paths are not volumes of a storage
+            if ":" in volid:
+                names.add(volid.split(":", 1)[0])
+        return sorted(names)
+
+    @property
     def disks(self):
         """The volumes of the current config of the VM, unused disks included, CD-ROMs and passed through devices
         excluded. A cloud-init drive is a CD-ROM held on a storage, it is kept."""

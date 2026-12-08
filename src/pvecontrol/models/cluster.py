@@ -311,6 +311,10 @@ class PVECluster:
             defaulter(resource, ["disk", "maxdisk"], 0) for resource in self.resources if resource["type"] == "storage"
         ]
 
+    def is_storage_available(self, nodename, storage_name):
+        """The storage is enabled on the node and the node reports it available, from cluster/resources"""
+        return any(s.node == nodename and s.storage == storage_name and s.status == "available" for s in self.storages)
+
     def get_storage(self, storage_name):
         return next(filter(lambda s: s.storage == storage_name, self.storages), None)
 

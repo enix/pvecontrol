@@ -1,8 +1,9 @@
 import json
 import logging
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import proxmoxer.core
 import responses
 
 from click.testing import CliRunner
@@ -11,15 +12,15 @@ from pvecontrol import pvecontrol
 from pvecontrol.models.node import NodeStatus
 from pvecontrol.models.task import PVETask
 from pvecontrol.models.vm import PVEVm
-from tests.fixtures.api import fake_vm
+from tests.fixtures.api import DEFAULT_VM_CONFIG, fake_storage_resource, fake_vm
 from tests.test_node_evacuate import fake_migrate
-from tests.testcase import PVEControlTestcase, fake_current_lock
+from tests.testcase import PVEMigrationTestcase, fake_current_lock
 
 UPID = "UPID:pve-devel-1:00001234:00005678:6AE38CD2:qmigrate:100:root@pam:"
 GIB = 1073741824
 
 
-class VmMigrateBaseTestcase(PVEControlTestcase):
+class VmMigrateBaseTestcase(PVEMigrationTestcase):
     """pve-devel-1 hosts VMs 100, 101 (running), 105 (stopped) and 106 (running, locked by a backup), pve-devel-2
     hosts VMs 102, 103 and 104 (running), pve-devel-3 is empty. Each VM has 1 GiB and 1 CPU"""
 
@@ -34,6 +35,7 @@ class VmMigrateBaseTestcase(PVEControlTestcase):
         return config
 
     def _post_setup(self):
+        super()._post_setup()
         # The HA state of the targets is read lazily, while the api is mocked
         _ = self.cluster.node_ha_states
 
@@ -61,6 +63,14 @@ class VmMigrateBaseTestcase(PVEControlTestcase):
 
     def _logged(self, text):
         return any(text in msg for msg in self.log)
+
+    def _storage_status(self, nodename, storage, status):
+        """Set the status of a storage on a node as cluster/resources gives it, None to disable it on the node"""
+        entry = next(s for s in self.cluster.storages if s.node == nodename and s.storage == storage)
+        if status is None:
+            self.cluster.storages.remove(entry)
+        else:
+            entry.status = status
 
     def _room(self, nodename, vms):
         """Leave room for that many VMs on the node, as far as memory goes"""
@@ -269,6 +279,74 @@ class VmMigrateExecutionTestcase(VmMigrateBaseTestcase):
         assert list(calls) == [100, 102]
         assert self._logged("Node pve-devel-1 is not online anymore, its VMs left are not migrated")
         assert self._logged("VM(s) not migrated, the source node went offline before VM(s): 101")
+
+
+class VmMigrateStorageTestcase(VmMigrateBaseTestcase):
+    """The disks of the VMs are on the local storage, VM 102 also has an ISO image on the shared isos storage"""
+
+    def _build_fixtures(self):
+        super()._build_fixtures()
+        self.storage_resources += [fake_storage_resource("isos", node["status"]["name"]) for node in self.nodes]
+        for contents in self.storages_contents.values():
+            contents["isos"] = []
+        self.vms[2] = fake_vm(
+            102, self.nodes[1], config=DEFAULT_VM_CONFIG | {"ide0": "isos:iso/debian.iso,media=cdrom,size=600M"}
+        )
+
+    def test_storage_unknown_on_the_target(self):
+        # As on a node whose LVM volume group is missing
+        self._storage_status("pve-devel-3", "local", "unknown")
+        result, calls = self._migrate(["100", "-t", "pve-devel-3", "--online"])
+        assert result.exit_code == 1
+        assert calls == {}
+        assert self._logged("No target has the storage(s) of VM 100 (vm-100) available (['local']), skipping")
+        assert self._logged("VM(s) not migrated, storages not available on the targets for VM(s): 100")
+
+    def test_storage_disabled_on_the_target(self):
+        self._storage_status("pve-devel-3", "local", None)
+        result, calls = self._migrate(["100", "-t", "pve-devel-3", "--online"])
+        assert result.exit_code == 1
+        assert calls == {}
+
+    def test_target_without_the_storage_skipped(self):
+        # pve-devel-2 comes first, pve-devel-3 takes the VM
+        self._storage_status("pve-devel-2", "local", "unknown")
+        result, calls = self._migrate(["100", "--online"])
+        assert result.exit_code == 0, result.output
+        assert calls == {100: ("pve-devel-3", True, False)}
+
+    def test_shared_storage_unavailable(self):
+        self._storage_status("pve-devel-3", "isos", "unknown")
+        result, calls = self._migrate(["100", "102", "-t", "pve-devel-3", "--online"])
+        assert result.exit_code == 1
+        assert list(calls) == [100]
+        assert self._logged("No target has the storage(s) of VM 102 (vm-102) available (['isos', 'local'])")
+
+    def test_storage_unavailable_since_the_plan(self):
+        def storage_lost():
+            self._storage_status("pve-devel-3", "local", "unknown")
+
+        # The cluster status read again after the first migration tells the storage went unavailable
+        result, calls = self._migrate(["100", "101", "-t", "pve-devel-3", "--online"], refresh=storage_lost)
+        assert result.exit_code == 1
+        assert list(calls) == [100]
+        assert self._logged(
+            "Storage(s) ['local'] of VM 101 (vm-101) not available on node pve-devel-3 anymore, skipping"
+        )
+        assert self._logged("VM(s) not migrated, storages not available on the targets for VM(s): 101")
+
+    def test_config_unreadable(self):
+        # The storages are not checked, Proxmox refuses the migration itself if needed
+        vm = self.cluster.get_vm(100)
+        vm._config = None  # pylint: disable=protected-access
+        vm._api = MagicMock()  # pylint: disable=protected-access
+        error = proxmoxer.core.ResourceException(403, "Forbidden", "Permission check failed")
+        vm._api.nodes.return_value.qemu.return_value.config.get.side_effect = error  # pylint: disable=protected-access
+        self._storage_status("pve-devel-3", "local", "unknown")
+        result, calls = self._migrate(["100", "-t", "pve-devel-3", "--online"])
+        assert result.exit_code == 0, result.output
+        assert list(calls) == [100]
+        assert self._logged("Cannot read the config of VM 100 (vm-100), its storages are not checked")
 
 
 class VmMigrateApiTestcase(VmMigrateBaseTestcase):

@@ -18,7 +18,7 @@ def migrate_vms(proxmox, vms, targets, options, prefix, named=()):
     selected, left = select_vms(
         proxmox, vms, options.filters, options.excludes, options.no_skip_stopped, options.online, named
     )
-    plan, left["unplaced"], _ = place(proxmox, selected, targets)
+    plan = place(proxmox, selected, targets, left)
 
     logging.debug(plan)
     if len(plan) == 0:
@@ -44,6 +44,7 @@ def new_left():
 
 LEFT_REASONS = {
     "source_offline": "source node not online for VM(s)",
+    "storage": "storages not available on the targets for VM(s)",
     "unplaced": "no target for VM(s)",
     "locked": "locked VM(s)",
     "need_online": "running VM(s) need --online",
@@ -120,25 +121,31 @@ def select_vms(proxmox, vms, filters, excludes, no_skip_stopped, online, named=(
     return selected, left
 
 
-def place(proxmox, vms, targets):
-    """Greedy placement, in VM order, against the allocations of the nodes it updates. Returns the (vm, target) pairs,
-    the VMs that fit nowhere, and the VMs whose only target is their own node"""
+def place(proxmox, vms, targets, left):
+    """Greedy placement, in VM order, against the allocations of the nodes it updates. Returns the (vm, target) pairs.
+    A VM goes to a target where every storage of its config is available and where it fits; the VMs without one are
+    added to left. A VM whose only target is its own node is not migrated, and is not left out"""
     memoryminimum = proxmox.config["node"]["memoryminimum"]
     cpufactor = proxmox.config["node"]["cpufactor"]
     plan = []
-    unplaced = []
-    already = []
     for vm in vms:
         logging.debug("Selecting node for VM: %i, maxmem: %i, cpus: %i", vm.vmid, vm.maxmem, vm.cpus)
         candidates = [dest for dest in targets if dest.node != vm.node]
         if targets and not candidates:
             logging.info("VM %s (%s) is already on node %s, skipping", vm.vmid, vm.name, vm.node)
-            already.append(vm)
             continue
-        dest = _first_fit(vm, candidates, memoryminimum, cpufactor)
+        storages = _vm_storages(vm)
+        reachable = [dest for dest in candidates if not _missing_storages(proxmox, dest.node, storages)]
+        if candidates and not reachable:
+            logging.warning(
+                "No target has the storage(s) of VM %s (%s) available (%s), skipping", vm.vmid, vm.name, storages
+            )
+            left["storage"].append(vm)
+            continue
+        dest = _first_fit(vm, reachable, memoryminimum, cpufactor)
         if not dest:
             logging.warning("No target found for VM %s (%s), skipping", vm.vmid, vm.name)
-            unplaced.append(vm)
+            left["unplaced"].append(vm)
             continue
         plan.append((vm, dest))
         dest.allocatedmem += vm.maxmem
@@ -154,7 +161,28 @@ def place(proxmox, vms, targets):
         if source and vm.status == VmStatus.RUNNING:
             source.allocatedmem -= vm.maxmem
             source.allocatedcpu -= vm.cpus
-    return plan, unplaced, already
+    return plan
+
+
+def _vm_storages(vm, warn=True):
+    """The storages of the volumes of the VM config, None when the config can't be read: Proxmox then refuses the
+    migration itself if a storage is missing on the target. The source node of the VM must be online"""
+    try:
+        return vm.storages
+    except proxmoxer.core.ResourceException as e:
+        if warn:
+            logging.warning(
+                "Cannot read the config of VM %s (%s), its storages are not checked: %s", vm.vmid, vm.name, e
+            )
+        return None
+
+
+def _missing_storages(proxmox, nodename, storages):
+    """The storages not available on the node, among storages (not checked when None)"""
+    missing = [storage for storage in storages or [] if not proxmox.is_storage_available(nodename, storage)]
+    if missing:
+        logging.debug("Discard target: %s, storage(s) not available: %s", nodename, missing)
+    return missing
 
 
 def _first_fit(vm, targets, memoryminimum, cpufactor):
@@ -190,6 +218,18 @@ def migrate_plan(proxmox, plan, left, dry_run, online, follow, wait):
                 logging.error("Node %s is not online anymore, its VMs left are not migrated", vm.node)
                 offline.add(vm.node)
             left["offline"].append(vm)
+            continue
+        # The cluster status read again may tell a storage went unavailable on the target since the plan was made
+        missing = _missing_storages(proxmox, dest.node, _vm_storages(vm, warn=False))
+        if missing:
+            logging.warning(
+                "Storage(s) %s of VM %s (%s) not available on node %s anymore, skipping",
+                missing,
+                vm.vmid,
+                vm.name,
+                dest.node,
+            )
+            left["storage"].append(vm)
             continue
         print(f"Migrate VM: {vm.vmid} / {vm.name} from {vm.node} to {dest.node}")
         try:
