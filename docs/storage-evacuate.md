@@ -80,7 +80,7 @@ Added while iterating on the first version:
 | Local storage scope | A local storage is a different storage on each node under one name: `--node` is mandatory, repeatable. On a shared storage, `--node` restricts to the VMs of those nodes |
 | Space accounting | The full size of the disk, `size=` of its VM config, never the space it uses on the storage, which is not reliable to prevent overcommit (a sparse raw file is listed at its used size). The storage listing only for a disk without `size=` (an unused disk) |
 | Reserve | `storage.diskminimum` in the configuration, in bytes, 10 GiB by default, global and per cluster like `node.memoryminimum`. A target keeps it free |
-| Disk format | `--format` (raw, qcow2 or vmdk), passed to `move_disk`. Proxmox moves a disk to a format its target doesn't store in the default format of the target (raw), with a line in the task log only, the task ending OK: with `--format`, only the targets storing it are used, as `GET /nodes/{node}/storage?format=1` tells (`PVECluster.storage_formats()`, 1 call per node holding targets, with `--format` only): no format table to maintain in pvecontrol, Proxmox knows the plugins and their options (`snapshot-as-volume-chain`). A target on a node where they can't be read, or missing from the list, is skipped. Without it, a disk keeps its format when its target stores it |
+| Disk format | `--format` (raw, qcow2 or vmdk), passed to `move_disk`. Proxmox moves a disk to a format its target doesn't store in the default format of the target (raw), with a line in the task log only, the task ending OK: with `--format`, only the targets storing it are used, as `GET /nodes/{node}/storage?format=1` tells (`PVECluster.storage_formats()`, 1 call per node holding targets): no format table to maintain in pvecontrol, Proxmox knows the plugins and their options (`snapshot-as-volume-chain`). A target on a node where they can't be read, or missing from the list, is skipped. Without it, a disk keeps its format when its target stores it. The formats are read without `--format` too, for display only (no warning, no target skipped): the plan and the `Move disk` line give the format and the size on the source (`format` of the storage content, else the extension of the volume name) and on the target (`--format`, else the source format when the target stores it, else the default of the target, as Proxmox picks it), "unknown format" when they can't be read |
 | Thin targets | `--thin-ignore-reserve` drops the reserve on thin provisioned targets. When `GET /storage` is refused, the reserve is kept everywhere, with a warning |
 | Storage kind | A target is of the same kind (local / shared) as the source; `--ignore-kind` lifts it. A disk of an HA VM moved from a shared to a local storage is logged with a warning |
 | VM status | Every VM, running or stopped: `move_disk` handles both, no `--online` nor `--no-skip-stopped` |
@@ -132,7 +132,11 @@ pvecontrol storage evacuate STORAGE [TARGET]... [--node NODE]... [--include-unus
    task waited for (`print_task(..., wait=True)`), the cluster read again after the wait. A refused or failed move is
    logged, the next disk goes on. Without `--keep-source`, the source storage is then listed again: a moved disk
    whose source volume is still there is left.
-6. **Exit code**: 1 when a disk to move is left (no target, locked, snapshots, node not online, source volume still
+6. **Summary**: printed on stdout at the end (`_print_summary()`), after the errors logged on stderr: the moved disks
+   (the planned ones with `--dry-run`) with their count, total size, and size and format on the source and on the
+   target (`DiskMove.describe()`), what became of the source volumes, the failed moves, and the disks left by reason.
+   Also printed when nothing could be planned but disks are left; not printed when the confirmation is declined.
+7. **Exit code**: 1 when a disk to move is left (no target, locked, snapshots, node not online, source volume still
    there) or a move failed; 0 otherwise, including when there is nothing to move, even without target.
 
 ## Review of the pull request
