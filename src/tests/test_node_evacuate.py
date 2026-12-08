@@ -23,10 +23,10 @@ UPID = "UPID:pve-devel-1:00001234:00005678:6AE38CD2:qmigrate:100:root@pam:"
 def fake_migrate(errors=None):
     """PVEVm.migrate() raising the API error of each VM in errors, by vmid"""
 
-    def migrate(vm, *_args):
+    def migrate(vm, *_args, dry_run=False):
         if vm.vmid in (errors or {}):
             raise proxmoxer.core.ResourceException(500, "Internal Server Error", errors[vm.vmid])
-        return "UPID"
+        return None if dry_run else "UPID"
 
     return migrate
 
@@ -66,14 +66,17 @@ class EvacuateBaseTestcase(PVEControlTestcase):
         with (
             patch("pvecontrol.actions.node.PVECluster.create_from_config", return_value=self.cluster),
             patch.object(self.cluster, "refresh", side_effect=refresh),
-            patch("pvecontrol.actions.node.print_task", return_value=task, side_effect=waited),
+            patch("pvecontrol.actions.migration.print_task", return_value=task, side_effect=waited),
             patch.object(PVEVm, "current_lock", autospec=True, side_effect=fake_current_lock(locks)),
             patch.object(PVEVm, "migrate", autospec=True, side_effect=fake_migrate(migrate_errors)) as migrate,
         ):
             result = CliRunner().invoke(
                 evacuate, args, obj={"args": SimpleNamespace(cluster="test")}, input=f"{confirmation}\n"
             )
-        calls = {call.args[0].vmid: call.args[1:] for call in migrate.call_args_list}
+        # The target, online and dry run of each migration, by vmid
+        calls = {
+            call.args[0].vmid: (*call.args[1:], call.kwargs.get("dry_run", False)) for call in migrate.call_args_list
+        }
         return result, calls
 
 
@@ -132,9 +135,26 @@ class EvacuateTestcase(EvacuateBaseTestcase):
         assert calls[100][1] is True
 
     def test_dry_run(self):
+        # The Proxmox precheck runs, the migration does not
         result, calls = self._evacuate(["pve-devel-1", "--online", "--dry-run"])
         assert result.exit_code == 0
-        assert calls == {}
+        assert calls == {100: ("pve-devel-2", True, True)}
+        assert "Dry run, skipping migration" in result.stdout
+
+    def test_dry_run_precheck_refused(self):
+        with self.assertLogs("root", level="ERROR") as log:
+            result, _ = self._evacuate(
+                ["pve-devel-1", "--online", "--dry-run"], migrate_errors={100: "can't migrate local device"}
+            )
+        assert result.exit_code == 1
+        assert any("Error migrating VM 100 (vm-100)" in msg for msg in log.output)
+        assert "Dry run, skipping migration" not in result.stdout
+
+    def test_force(self):
+        # No confirmation is read
+        result, calls = self._evacuate(["pve-devel-1", "--online", "--force"], confirmation="no")
+        assert result.exit_code == 0
+        assert list(calls) == [100]
 
     def test_aborted(self):
         with self.assertLogs("root", level="ERROR") as log:
@@ -202,11 +222,15 @@ class EvacuateLockedVmTestcase(EvacuateBaseTestcase):
         assert any("not fully evacuated, locked VM(s): 100" in msg for msg in log.output)
         assert not any("Migration failed" in msg for msg in log.output)
 
-    def test_lock_not_read_in_dry_run(self):
-        result, calls = self._evacuate(["pve-devel-1", "--online", "--dry-run"], locks={100: "backup"})
+    def test_lock_read_in_dry_run(self):
+        # A dry run tells the real migration would be refused
+        with self.assertLogs("root", level="WARNING") as log:
+            result, calls = self._evacuate(["pve-devel-1", "--online", "--dry-run"], locks={100: "backup"})
         assert result.exit_code == 1
-        assert calls == {}
-        assert result.stdout.count("Dry run, skipping migration") == 2
+        assert list(calls) == [105]
+        assert result.stdout.count("Dry run, skipping migration") == 1
+        assert any("VM 100 (vm-100) is now locked (backup), skipping" in msg for msg in log.output)
+        assert any("locked VM(s): 106, 100" in msg for msg in log.output)
 
     def test_migration_error_does_not_stop_the_evacuation(self):
         with self.assertLogs("root", level="ERROR") as log:
@@ -229,8 +253,8 @@ class EvacuateLockedVmTestcase(EvacuateBaseTestcase):
             )
         assert result.exit_code == 1
         assert list(calls) == [100]
-        assert any("Node pve-devel-1 is not online anymore, stopping the evacuation" in msg for msg in log.output)
-        assert any("not fully evacuated, the node went offline before VM(s): 105" in msg for msg in log.output)
+        assert any("Node pve-devel-1 is not online anymore, its VMs left are not migrated" in msg for msg in log.output)
+        assert any("not fully evacuated, the source node went offline before VM(s): 105" in msg for msg in log.output)
         assert not any("Migration failed" in msg for msg in log.output)
 
     def test_source_node_goes_offline_during_a_migration(self):
@@ -254,7 +278,7 @@ class EvacuateLockedVmTestcase(EvacuateBaseTestcase):
         assert result.exit_code == 1
         assert list(calls) == [100]
         # The lock of VM 105 is not read from the node: it went offline while the migration of VM 100 was waited for
-        assert any("not fully evacuated, the node went offline before VM(s): 105" in msg for msg in log.output)
+        assert any("not fully evacuated, the source node went offline before VM(s): 105" in msg for msg in log.output)
         assert not any("Migration failed" in msg for msg in log.output)
 
 
@@ -425,7 +449,7 @@ class EvacuateHaMaintenanceBaseTestcase(EvacuateBaseTestcase):
             patch("pvecontrol.actions.node.PVECluster.create_from_config", return_value=self.cluster),
             patch.object(self.cluster, "refresh", side_effect=self._drain if drain else None) as refresh,
             patch("pvecontrol.actions.node.wait_drained", side_effect=wait_drained) as wait,
-            patch("pvecontrol.actions.node.print_task", return_value=task),
+            patch("pvecontrol.actions.migration.print_task", return_value=task),
             patch.object(PVEVm, "current_lock", autospec=True, side_effect=fake_current_lock()),
             patch.object(PVEVm, "migrate", autospec=True, return_value="UPID") as migrate,
             self.assertLogs("root", level="DEBUG") as log,
@@ -538,8 +562,17 @@ class EvacuateHaMaintenanceModeTestcase(EvacuateHaMaintenanceBaseTestcase):
         assert self._logged("the plan doesn't account for the HA VMs")
         assert self._logged("VM 100 (vm-100) is managed by HA (started), left to the HA manager")
         assert "Migrating VM 105" in result.stdout
-        assert migrated == []
+        # Only the Proxmox precheck of VM 105 runs
+        assert migrated == [105]
+        assert "Dry run, skipping migration" in result.stdout
         assert not self._logged("stays in HA maintenance mode")
+
+    def test_force(self):
+        # Neither the maintenance request nor the plan is confirmed
+        result, puts, migrated = self._evacuate_ha(["--online", "--force"], answers="n\nn\n")
+        assert result.exit_code == 0, result.output
+        assert len(puts) == 1
+        assert migrated == [105]
 
     def test_old_pve_manager(self):
         self.cluster.find_node("pve-devel-1").version = {"version": "9.1.4", "release": "9.1"}

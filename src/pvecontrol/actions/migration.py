@@ -1,0 +1,230 @@
+"""Migration of a set of VMs, shared by node evacuate and vm migrate: target selection, capacity placement, the
+migrations themselves and the report of the VMs left out"""
+
+import logging
+import sys
+
+import proxmoxer.core
+
+from pvecontrol.models.node import NodeStatus
+from pvecontrol.models.vm import VmStatus, vm_selected
+from pvecontrol.utils import confirm, print_task
+
+
+def migrate_vms(proxmox, vms, targets, options, prefix, named=()):
+    """Select the VMs to migrate among vms, place them on the targets, print the plan, ask for confirmation and
+    migrate them, then report the VMs left out, each line starting with prefix. Exit 1 when a VM is left out or a
+    migration failed. options holds the values of the migration and VM selection options"""
+    selected, left = select_vms(
+        proxmox, vms, options.filters, options.excludes, options.no_skip_stopped, options.online, named
+    )
+    plan, left["unplaced"], _ = place(proxmox, selected, targets)
+
+    logging.debug(plan)
+    if len(plan) == 0:
+        if log_vms_left(prefix, left):
+            sys.exit(1)
+        logging.info("No VM to migrate")
+        return
+    print_plan(plan)
+    if not confirm(options.force):
+        sys.exit(1)
+
+    failed = migrate_plan(proxmox, plan, left, options.dry_run, options.online, options.follow, options.wait)
+    if failed:
+        logging.error("Migration failed for VM(s): %s", vmids(failed))
+    if log_vms_left(prefix, left) or failed:
+        sys.exit(1)
+
+
+def new_left():
+    """The VMs left out, by reason, in the order they are reported"""
+    return {reason: [] for reason in LEFT_REASONS}
+
+
+LEFT_REASONS = {
+    "source_offline": "source node not online for VM(s)",
+    "unplaced": "no target for VM(s)",
+    "locked": "locked VM(s)",
+    "need_online": "running VM(s) need --online",
+    "offline": "the source node went offline before VM(s)",
+}
+
+
+def find_targets(proxmox, patterns, srcnode=None):
+    """The online nodes matching the glob patterns, every online node without pattern, leaving out srcnode and the
+    nodes the HA manager can't place resources on"""
+    targets = []
+    if patterns:
+        for pattern in dict.fromkeys(patterns):
+            nodes = proxmox.find_nodes(pattern)
+            if not nodes:
+                logging.warning("No node match the pattern %s, skipping", pattern)
+            for node in nodes:
+                if srcnode and node.node == srcnode.node:
+                    logging.warning("Target node %s is the same as source node, skipping", node.node)
+                elif node.status != NodeStatus.ONLINE:
+                    logging.warning("Target node %s is not online, skipping", node.node)
+                elif not node.ha_state.available:
+                    logging.warning("Target node %s is in HA state %s, skipping", node.node, node.ha_state)
+                elif node not in targets:
+                    targets.append(node)
+    else:
+        targets = [
+            n for n in proxmox.nodes if n.status == NodeStatus.ONLINE and not (srcnode and n.node == srcnode.node)
+        ]
+        for unavailable in [n for n in targets if not n.ha_state.available]:
+            logging.warning("Node %s is in HA state %s, it is not a target", unavailable.node, unavailable.ha_state)
+        targets = [n for n in targets if n.ha_state.available]
+    if len(targets) == 0:
+        # Nothing to migrate needs no target: the VMs that can't be placed are reported once the plan is built
+        logging.warning("No target node available")
+    logging.debug("Migration targets: %s", ([t.node for t in targets]))
+    return targets
+
+
+# Each check is a reason to leave a VM out, they read best in a row
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments
+def select_vms(proxmox, vms, filters, excludes, no_skip_stopped, online, named=()):
+    """The VMs to migrate among vms, and the VMs left out by reason. A stopped VM in named, the VMIDs given by the
+    user, is skipped with a warning rather than silently"""
+    selected = []
+    left = new_left()
+    for vm in vms:
+        # An excluded VM is left on purpose: it is not reported
+        if not vm_selected(vm, filters, excludes):
+            logging.info("VM %s (%s) is excluded by --filter / --exclude, skipping", vm.vmid, vm.name)
+            continue
+        # The VMs of a node that is not online have an unknown status, and every call to the node fails
+        if not proxmox.is_node_online(vm.node):
+            logging.warning("VM %s (%s) is on node %s, which is not online, skipping", vm.vmid, vm.name, vm.node)
+            left["source_offline"].append(vm)
+            continue
+        if vm.status != VmStatus.RUNNING and not no_skip_stopped:
+            if vm.vmid in named:
+                logging.warning("VM %s (%s) is not running, use --no-skip-stopped to migrate it", vm.vmid, vm.name)
+            else:
+                logging.debug("VM %i is not running, skipping", vm.vmid)
+            continue
+        # PVE refuses to migrate a locked VM (backup, snapshot...)
+        if vm.lock:
+            logging.warning("VM %s (%s) is locked (%s), skipping", vm.vmid, vm.name, vm.lock)
+            left["locked"].append(vm)
+            continue
+        # PVE refuses to migrate a running VM offline
+        if vm.status == VmStatus.RUNNING and not online:
+            logging.warning("VM %s (%s) is running, use --online to migrate it, skipping", vm.vmid, vm.name)
+            left["need_online"].append(vm)
+            continue
+        selected.append(vm)
+    return selected, left
+
+
+def place(proxmox, vms, targets):
+    """Greedy placement, in VM order, against the allocations of the nodes it updates. Returns the (vm, target) pairs,
+    the VMs that fit nowhere, and the VMs whose only target is their own node"""
+    memoryminimum = proxmox.config["node"]["memoryminimum"]
+    cpufactor = proxmox.config["node"]["cpufactor"]
+    plan = []
+    unplaced = []
+    already = []
+    for vm in vms:
+        logging.debug("Selecting node for VM: %i, maxmem: %i, cpus: %i", vm.vmid, vm.maxmem, vm.cpus)
+        candidates = [dest for dest in targets if dest.node != vm.node]
+        if targets and not candidates:
+            logging.info("VM %s (%s) is already on node %s, skipping", vm.vmid, vm.name, vm.node)
+            already.append(vm)
+            continue
+        dest = _first_fit(vm, candidates, memoryminimum, cpufactor)
+        if not dest:
+            logging.warning("No target found for VM %s (%s), skipping", vm.vmid, vm.name)
+            unplaced.append(vm)
+            continue
+        plan.append((vm, dest))
+        dest.allocatedmem += vm.maxmem
+        dest.allocatedcpu += vm.cpus
+        logging.debug(
+            "Selected target %s: new allocatedmem %i, new allocatedcpu %i",
+            dest.node,
+            dest.allocatedmem,
+            dest.allocatedcpu,
+        )
+        # The migrations run in plan order: the next VMs may use the room this one leaves on its node
+        source = proxmox.find_node(vm.node)
+        if source and vm.status == VmStatus.RUNNING:
+            source.allocatedmem -= vm.maxmem
+            source.allocatedcpu -= vm.cpus
+    return plan, unplaced, already
+
+
+def _first_fit(vm, targets, memoryminimum, cpufactor):
+    for dest in targets:
+        logging.debug(
+            "Test target: %s, allocatedmem: %i, allocatedcpu: %i", dest.node, dest.allocatedmem, dest.allocatedcpu
+        )
+        if (vm.maxmem + dest.allocatedmem) > (dest.maxmem - memoryminimum):
+            logging.debug("Discard target: %s, will overcommit ram", dest.node)
+        elif (vm.cpus + dest.allocatedcpu) > (dest.maxcpu * cpufactor):
+            logging.debug("Discard target: %s, will overcommit cpu", dest.node)
+        else:
+            return dest
+    return None
+
+
+def print_plan(plan):
+    for vm, dest in plan:
+        print(f"Migrating VM {vm.vmid} ({vm.name}) from {vm.node} to {dest.node}")
+
+
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments
+def migrate_plan(proxmox, plan, left, dry_run, online, follow, wait):
+    """Migrate the VMs of the plan, return the failed ones: one failure doesn't stop the others. The VMs of a source
+    node that is not online anymore are left out. A dry run reads the lock and runs the Proxmox precheck"""
+    failed = []
+    offline = set()
+    for vm, dest in plan:
+        # The cluster status is read again after each migration. Every API call proxied to a node that is not online
+        # fails or hangs until the timeout
+        if not proxmox.is_node_online(vm.node):
+            if vm.node not in offline:
+                logging.error("Node %s is not online anymore, its VMs left are not migrated", vm.node)
+                offline.add(vm.node)
+            left["offline"].append(vm)
+            continue
+        print(f"Migrate VM: {vm.vmid} / {vm.name} from {vm.node} to {dest.node}")
+        try:
+            # A backup job may have locked the VM since the plan was made, PVE would refuse it with a bare HTTP 500
+            if vm.current_lock():
+                logging.warning("VM %s (%s) is now locked (%s), skipping", vm.vmid, vm.name, vm.lock)
+                left["locked"].append(vm)
+                continue
+            upid = vm.migrate(dest.node, online, dry_run=dry_run)
+        except proxmoxer.core.ResourceException as e:
+            logging.error("Error migrating VM %s (%s): %s", vm.vmid, vm.name, e)
+            failed.append(vm)
+            continue
+        if dry_run:
+            print("Dry run, skipping migration")
+            continue
+        logging.debug("Migration UPID: %s", upid)
+        proxmox.refresh()
+        task = print_task(proxmox, upid, follow, wait)
+        if follow or wait:
+            # The source node may have gone offline during the migration: read its status again before calling it
+            proxmox.refresh()
+        # Without --follow or --wait the task is usually still running and its result is unknown
+        if task.failed():
+            failed.append(vm)
+    return failed
+
+
+def vmids(vms):
+    return ", ".join(str(vm.vmid) for vm in vms)
+
+
+def log_vms_left(prefix, left):
+    """Log the VMs left out, by reason, each line starting with prefix, return True if there are any"""
+    for reason, vms in left.items():
+        if vms:
+            logging.error("%s, %s: %s", prefix, LEFT_REASONS[reason], vmids(vms))
+    return any(left.values())

@@ -70,10 +70,37 @@ def task_related_command(func):
 
 
 def migration_related_command(func):
-    func = click.option("--dry-run", is_flag=True, help="Dry run, do not execute migration for real")(func)
+    func = click.option(
+        "--dry-run",
+        is_flag=True,
+        help="Dry run, run the Proxmox migration precheck of each VM but do not execute the migrations",
+    )(func)
     func = click.option("--online", is_flag=True, default=False, help="Perform an online migration")(func)
     func = task_related_command(func)
     return func
+
+
+def vm_selection_options(columns):
+    """The options that select the VMs to migrate among those given, shared by node evacuate and vm migrate"""
+
+    def _add_options(func):
+        func = filter_option(
+            columns,
+            "--exclude",
+            "excludes",
+            help_text="Leave out the VMs whose column matches the regex (can be set multiple times)",
+        )(func)
+        func = filter_option(
+            columns,
+            "--filter",
+            "filters",
+            help_text="Only migrate the VMs whose column matches the regex, as vm list --filter (can be set multiple "
+            "times)",
+        )(func)
+        func = click.option("--no-skip-stopped", is_flag=True, help="Don't skip VMs that are stopped")(func)
+        return func
+
+    return _add_options
 
 
 class ResourceGroup(click.Group):
