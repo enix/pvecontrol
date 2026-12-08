@@ -322,6 +322,18 @@ class TaskNodeLostTestcase(unittest.TestCase):
             assert exit_info.exception.code == 1, options
             assert "Lost track of task" in "\n".join(logs.output), options
 
+    def test_wait_returns_lost_task(self):
+        # storage evacuate goes on with the disks of the other nodes
+        for options in [{"wait": True}, {"follow": True}]:
+            task = self._task()
+            proxmox = MagicMock()
+            proxmox.get_task.return_value = task
+            proxmox.is_node_online.return_value = True
+            with patch("pvecontrol.utils.time.sleep"), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertLogs(level="ERROR") as logs:
+                    assert print_task(proxmox, UPID_ONLINE, exit_if_lost=False, **options).unknown(), options
+            assert "Lost track of task" in "\n".join(logs.output), options
+
     def _print_task(self, task, **options):
         proxmox = MagicMock()
         proxmox.get_task.return_value = task

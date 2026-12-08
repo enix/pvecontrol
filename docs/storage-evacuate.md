@@ -155,7 +155,29 @@ Fixed after a run on enix-proxmox-2, whose token lacked `VM.Config.Disk`: the st
 found no disk to move and exited 0. The disks are taken from the VM configs since, and the privileges are checked
 before the plan.
 
-Not changed: `PVECluster.refresh()` reading the HA status needs `Sys.Audit` on `/`, the minimal pvecontrol privilege.
+Fixed after the later Copilot reviews:
+
+- The cluster is read again once the plan is confirmed, before the first move: the confirmation may have waited
+  long, a node gone offline or a target filled meanwhile.
+- A disk that grew since the plan (its size in the config read right before its move) is left, as `changed`.
+- After a move refused by the API (an HTTP 595 when the node goes down), the cluster is read again: the other disks
+  of that node are not sent to it.
+- A node lost while a move is waited for (`print_task(..., exit_if_lost=False)`) counts the move as failed, the disks
+  of the other nodes go on; `print_task` used to exit 1.
+- A task whose status is gone from its node is `VANISHED` (`PVETask.refresh()`), it was polled forever.
+- A VM of an offline node with no volume in the content is reported, `volumes unknown`, when the user holds neither
+  `VM.Config.Disk` on it nor `Datastore.Allocate` on the storage: the content hides its volumes.
+- The VM configs are read with `current=1` (`PVEVm.read_config(current=True)`), at plan time and before each move:
+  the config `move_disk` works on, without the pending changes of a running VM.
+- A cloud-init drive is told by the name of its volume only (`is_cloudinit_volume()`), not by the name of its
+  storage.
+
+Not changed:
+
+- The size of an `unusedN` disk, which has no size in the config, comes from the storage content: the full size of a
+  raw or qcow2 volume. Only a TPM state left unused is listed below its size (16.5 KiB for 4 MiB), with
+  `--include-unused` only.
+- `PVECluster.refresh()` reading the HA status needs `Sys.Audit` on `/`, the minimal pvecontrol privilege.
 
 ## Implementation
 

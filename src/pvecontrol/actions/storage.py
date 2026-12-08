@@ -117,6 +117,7 @@ def evacuate(
     proxmox = PVECluster.create_from_config(ctx.obj["args"].cluster)
     sources, shared = _source_storages(proxmox, storage, nodes)
     left = {reason: [] for reason in _LEFT_REASONS}
+    allowed = _privilege_check(proxmox)
     moves = _select_disks(
         proxmox,
         storage,
@@ -125,11 +126,10 @@ def evacuate(
         nodes,
         (include_unused, include_cloudinit),
         keep_source,
-        filters,
-        excludes,
+        (filters, excludes),
+        allowed,
         left,
     )
-    allowed = _privilege_check(proxmox)
     _check_vm_privilege(moves, allowed)
     # Without a kind to match, any storage holding VM disks is a target
     targets = _find_targets(proxmox, storage, None if ignore_kind else shared, target, nodes, allowed, disk_format)
@@ -257,13 +257,15 @@ def _check_sources_freed(proxmox, sources, moved, left):
 
 # Each option of evacuate is an argument, they are most of the locals
 # pylint: disable-next=too-many-locals
-def _select_disks(proxmox, name, sources, shared, nodes, kinds, keep_source, filters, excludes, left):
-    """The disks to move, in VM order. kinds tells whether the unused disks and the cloud-init drives are moved. The
-    ones evacuate leaves are added to left by reason, the volumes no VM config references are only reported: Proxmox
-    can move the disks of a VM only.
+def _select_disks(proxmox, name, sources, shared, nodes, kinds, keep_source, vm_filters, allowed, left):
+    """The disks to move, in VM order. kinds tells whether the unused disks and the cloud-init drives are moved,
+    vm_filters holds the --filter and --exclude of the VMs. The ones evacuate leaves are added to left by reason, the
+    volumes no VM config references are only reported: Proxmox can move the disks of a VM only.
 
-    The disks come from the configs of the VMs, read for every VM the storage may hold disks of. The storage content
-    is no inventory: Proxmox silently drops from it the volumes of the VMs the user lacks VM.Config.Disk on.
+    The disks come from the current configs of the VMs, read for every VM the storage may hold disks of, as move_disk
+    sees them: without the pending changes of a running VM. The storage content is no inventory: Proxmox silently
+    drops from it the volumes of the VMs the user lacks VM.Config.Disk on, unless it holds Datastore.Allocate on the
+    storage.
     """
     moves = []
     for source in sources:
@@ -280,7 +282,7 @@ def _select_disks(proxmox, name, sources, shared, nodes, kinds, keep_source, fil
                 continue
             mine = listed.get(vm.vmid, [])
             # An excluded VM is left on purpose: it doesn't make the evacuation fail
-            if not vm_selected(vm, filters, excludes):
+            if not vm_selected(vm, *vm_filters):
                 if mine:
                     logging.info("VM %s (%s) is excluded by --filter / --exclude, skipping", vm.vmid, vm.name)
                 referenced.update(mine)
@@ -293,7 +295,21 @@ def _select_disks(proxmox, name, sources, shared, nodes, kinds, keep_source, fil
                         "VM %s (%s) is on node %s, which is not online, skipping", vm.vmid, vm.name, vm.node
                     )
                     left["offline"].append(f"{vm.vmid} ({len(mine)} volume(s))")
+                elif not (
+                    allowed(f"/vms/{vm.vmid}", "VM.Config.Disk") or allowed(f"/storage/{name}", "Datastore.Allocate")
+                ):
+                    # The content hides its volumes: it may have some
+                    logging.warning(
+                        "VM %s (%s) is on node %s, which is not online, and its volumes on storage %s can't be listed "
+                        "without VM.Config.Disk, skipping",
+                        vm.vmid,
+                        vm.name,
+                        vm.node,
+                        name,
+                    )
+                    left["offline"].append(f"{vm.vmid} (volumes unknown)")
                 continue
+            vm.read_config(current=True)
             disks = [disk for disk in vm.disks if disk.storage == name]
             referenced.update(_volume_name(disk.volid) for disk in disks)
             moves += _select_vm_disks(vm, disks, volumes, kinds, keep_source, left)
@@ -585,16 +601,18 @@ def _target_has_room(proxmox, move, reserves):
 def _start_move(move, keep_source, disk_format, left):
     """Read the config of the VM again and start the move of the disk, return its UPID, None when it is left.
 
-    A backup job may have locked the VM since the plan was made, and the config key may now name another volume:
-    the move is checked against the volume of the plan, and refused by Proxmox if the config changes meanwhile.
+    A backup job may have locked the VM since the plan was made, and the config key may now name another volume, or
+    the disk may have grown: the move is checked against the volume and the size of the plan, and refused by Proxmox
+    if the config changes meanwhile.
     """
     vm = move.vm
-    config = vm.read_config()
+    config = vm.read_config(current=True)
     if vm.lock:
         logging.warning("VM %s (%s) is now locked (%s), skipping disk %s", vm.vmid, vm.name, vm.lock, move.disk.key)
         left["locked"].append(move)
         return None
-    volid = next((disk.volid for disk in vm.disks if disk.key == move.disk.key), None)
+    disk = next((disk for disk in vm.disks if disk.key == move.disk.key), None)
+    volid = disk.volid if disk else None
     if volid != move.disk.volid:
         logging.warning(
             "Disk %s of VM %s (%s) is %s now, not %s anymore, skipping",
@@ -603,6 +621,17 @@ def _start_move(move, keep_source, disk_format, left):
             vm.name,
             volid or "gone",
             move.disk.volid,
+        )
+        left["changed"].append(move)
+        return None
+    # The target was checked for the size of the plan
+    if disk.size > move.size:
+        logging.warning(
+            "Disk %s of VM %s (%s) grew to %s since the plan, skipping",
+            move.disk.key,
+            vm.vmid,
+            vm.name,
+            naturalsize(disk.size, binary=True),
         )
         left["changed"].append(move)
         return None
@@ -620,6 +649,9 @@ def _move_plan(proxmox, plan, reserves, left, keep_source, disk_format, dry_run,
     ones: one failure doesn't stop the others"""
     moved = []
     failed = []
+    if not dry_run:
+        # The confirmation may have waited long: a node may have gone offline, another workload filled a target
+        proxmox.refresh()
     for move in plan:
         vm = move.vm
         # The cluster status is read again after each move. Every API call proxied to a node that is not online
@@ -640,16 +672,27 @@ def _move_plan(proxmox, plan, reserves, left, keep_source, disk_format, dry_run,
         except proxmoxer.core.ResourceException as e:
             logging.error("Error moving disk %s of VM %s (%s): %s", move.disk.key, vm.vmid, vm.name, e)
             failed.append(move)
+            # The node may have gone offline (HTTP 595): its status is read again before its next disk
+            proxmox.refresh()
             continue
         if upid is None:
             continue
         logging.debug("Move UPID: %s", upid)
         proxmox.refresh()
         # The next move may be a disk of the same VM, which Proxmox locks during a move: wait for each one
-        task = print_task(proxmox, upid, follow, wait=True)
+        task = print_task(proxmox, upid, follow, wait=True, exit_if_lost=False)
         # The node of the next disk may have gone offline during the move: read its status again before calling it
         proxmox.refresh()
-        if task.vanished():
+        if task.unknown():
+            # Its node can't be reached anymore: the disks of the other nodes go on
+            logging.error(
+                "The result of the move of disk %s of VM %s is unknown, node %s can't be reached",
+                move.disk.key,
+                vm.vmid,
+                vm.node,
+            )
+            failed.append(move)
+        elif task.vanished():
             # Its status is gone from the node: the VM may still be locked, the move may have failed
             logging.error(
                 "The result of the move of disk %s of VM %s is unknown, task %s vanished", move.disk.key, vm.vmid, upid
