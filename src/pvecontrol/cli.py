@@ -70,6 +70,7 @@ def task_related_command(func):
 
 
 def migration_related_command(func):
+    func = click.option("--force", is_flag=True, help="Do not ask for confirmation before migrating")(func)
     func = click.option(
         "--dry-run",
         is_flag=True,
@@ -101,6 +102,24 @@ def vm_selection_options(columns):
         return func
 
     return _add_options
+
+
+class VmidRangeType(click.ParamType):
+    """A VMID, or an inclusive range of VMIDs FIRST-LAST, converted to a (first, last) pair, last None for a VMID"""
+
+    name = "vmid"
+
+    def convert(self, value, param, ctx):
+        if isinstance(value, tuple):
+            return value
+        match = re.fullmatch(r"(\d+)(?:-(\d+))?", str(value).strip())
+        if not match:
+            self.fail(f"'{value}' is neither a VMID nor a range of VMIDs FIRST-LAST", param, ctx)
+        first = int(match.group(1))
+        last = int(match.group(2)) if match.group(2) is not None else None
+        if last is not None and first > last:
+            self.fail(f"invalid range '{value}': {first} is greater than {last}", param, ctx)
+        return (first, last)
 
 
 class ResourceGroup(click.Group):

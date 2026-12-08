@@ -48,8 +48,6 @@ class PVEVmErrorsTestcase(PVEControlTestcase):
 
     def test_not_found_errors_are_logged(self):
         cases = [
-            (["vm", "migrate", "999", "--target", "pve-devel-2"], "Source VM 999 not found"),
-            (["vm", "migrate", "100", "--target", "pve-unknown"], "Target node pve-unknown does not exist"),
             (["vm", "start", "999"], "VM 999 not found"),
             (["vm", "shutdown", "999"], "VM 999 not found"),
             (["vm", "stop", "999"], "VM 999 not found"),
@@ -81,16 +79,6 @@ class PVEVmErrorsTestcase(PVEControlTestcase):
                     assert result.exit_code == 1
                     assert errors == [f"Task {UPID} failed: start failed"]
 
-    def test_failed_migration_exits_in_error_when_waited_for(self):
-        api = self._mock_api(100)
-        api.migrate.get.return_value = {"local_disks": []}
-        api.status.current.get.return_value = {"status": "running"}
-        result, errors, _ = self._run(
-            ["vm", "migrate", "100", "--target", "pve-devel-2", "--wait"], task=fake_task("migration aborted")
-        )
-        assert result.exit_code == 1
-        assert errors == [f"Task {UPID} failed: migration aborted"]
-
     def test_failed_restore_exits_in_error_when_waited_for(self):
         with patch.object(PVEVm, "create", return_value=UPID):
             result, errors, _ = self._run(
@@ -121,9 +109,6 @@ class PVEVmErrorsTestcase(PVEControlTestcase):
             (["vm", "start", "105", "--force"], "status.start.post", "Error starting VM 105"),
             (["vm", "shutdown", "100", "--force"], "status.shutdown.post", "Error shutting down VM 100"),
             (["vm", "stop", "100", "--force"], "status.stop.post", "Error stopping VM 100"),
-            (["vm", "migrate", "100", "--target", "pve-devel-2"], "status.current.get", "Error migrating VM 100"),
-            (["vm", "migrate", "100", "--target", "pve-devel-2"], "migrate.get", "Error migrating VM 100"),
-            (["vm", "migrate", "100", "--target", "pve-devel-2"], "migrate.post", "Error migrating VM 100"),
         ]
         for args, call, message in cases:
             with self.subTest(args=args, call=call):

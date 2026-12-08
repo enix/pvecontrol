@@ -36,7 +36,6 @@ def root():
 @click.argument("node", required=True)
 @click.argument("target", nargs=-1)
 @migration_related_command
-@click.option("--force", is_flag=True, help="Do not ask for confirmation before migrating")
 @vm_selection_options(VM_COLUMNS)
 @click.option(
     "--ha-maintenance",

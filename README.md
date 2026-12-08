@@ -293,7 +293,7 @@ Commands:
   task list               List tasks in the cluster
   user list               List users in the cluster
   vm list                 List VMs in the cluster
-  vm migrate              Migrate VMs in the cluster
+  vm migrate              Migrate VMs to one or multiple target nodes
   vm restore              Restore a VM from a backup archive
   vm shutdown             Cleanly shutdown a VM
   vm start                Start a VM
@@ -369,11 +369,21 @@ $ pvecontrol vm list --filter node '^pve-node-1$' --filter ha_state '^-$'
 
 ### vm migrate
 
-`vm migrate VMID --target NODE` migrates a VM to another node. Use `--online` for a live migration of a running VM. Disks on local storages are migrated along (`with-local-disks`). `--dry-run` runs the Proxmox migration precheck but doesn't start the migration. Unlike `node evacuate`, `vm migrate` does not check that the target node has enough CPU or memory left. A locked VM (a running backup, for instance) is refused with an error naming the lock, read from the node right before the migration.
+`vm migrate [VMID|FIRST-LAST]... [--target NODE]...` migrates one or several VMs, from any node, to other nodes. It works as [node evacuate](#node-evacuate), with the same options, placement, checks and report; only the way the VMs are selected differs.
 
 ```shell
 $ pvecontrol vm migrate 100 --target pve-node-2 --online --wait
+$ pvecontrol vm migrate 100 105-110 200 --target 'pve-node-[23]' --online
+$ pvecontrol vm migrate --filter tags k8s --filter node pve-node-1 --online --force
 ```
+
+- **Which VMs**: VMIDs (`100 101`), inclusive ranges of VMIDs (`105-110`, the VMs of the cluster in that range) and `--filter COLUMN REGEXP`, which all combine. At least one VMID, range or `--filter` is required. Without VMID nor range, the filters select among every VM of the cluster; with some, they narrow them down. A VMID given alone that doesn't exist is an error, before any migration; the VMIDs of a range that don't exist are not. The VMs are migrated in the order given, without duplicates, a range in VMID order, every VM of the cluster in VMID order. `--exclude COLUMN REGEXP` leaves out the VMs that match.
+- **Stopped VMs**: skipped unless `--no-skip-stopped`, as in `node evacuate`. A stopped VM given by its VMID is skipped with a warning, it doesn't make the command fail.
+- **Targets**: given with `--target` (`-t`, repeatable, node names or glob patterns), every online node of the cluster by default; the nodes that are not online or that the HA manager can't place resources on are skipped with a warning. A VM is never placed on its own node: a VM whose only target is its own node is skipped, as already there.
+- **Capacity**: every migration, a single one included, is checked against `memoryminimum` and `cpufactor`, as in `node evacuate`. A VM that fits no target is not migrated. The room a running VM leaves on its node counts for the VMs placed after it.
+- **Confirmation**: the planned migrations are displayed, then confirmation is always asked, unless `--force`. Scripts calling `vm migrate` need `--force`.
+- **VMs on a node that is not online**: skipped. The cluster status is read again after each migration, a node that goes offline meanwhile has its VMs not migrated yet left out; the VMs of the other nodes go on.
+- `--online`, locked VMs, `--dry-run`, `--wait` / `--follow` and the exit code: as in [node evacuate](#node-evacuate), the VMs left out being reported as not migrated.
 
 ### vm start, vm shutdown, vm stop
 
