@@ -34,9 +34,20 @@ class DiskMove:
     disk: object
     size: int
     target: object = None
+    # The format of the source volume, and the one Proxmox writes on the target, empty when unknown
+    source_format: str = ""
+    target_format: str = ""
 
     def __str__(self):
         return f"{self.vm.vmid}/{self.disk.key}"
+
+    def describe(self):
+        """The source and the target of the move, with the format and the size of the disk on each"""
+        size = naturalsize(self.size, binary=True)
+        return (
+            f"from {self.disk.storage} ({self.source_format or 'unknown format'}, {size}) "
+            f"to {self.target.storage} ({self.target_format or 'unknown format'}, {size})"
+        )
 
 
 @root.command()
@@ -132,20 +143,24 @@ def evacuate(
     )
     _check_vm_privilege(moves, allowed)
     # Without a kind to match, any storage holding VM disks is a target
-    targets = _find_targets(proxmox, storage, None if ignore_kind else shared, target, nodes, allowed, disk_format)
+    targets, formats = _find_targets(
+        proxmox, storage, None if ignore_kind else shared, target, nodes, allowed, disk_format
+    )
     reserves = _reserves(proxmox, targets, thin_ignore_reserve)
     plan = _place(moves, targets, reserves, shared, left)
+    for move in plan:
+        move.target_format = _target_disk_format(move, formats, disk_format)
 
     if not plan:
         if _log_disks_left(storage, left):
+            _print_summary(storage, plan, ([], []), left, keep_source, dry_run)
             sys.exit(1)
         logging.info("No disk to move")
         return
     for move in plan:
         print(
-            f"Moving disk {move.disk.key} ({move.disk.volid}, {naturalsize(move.size, binary=True)}) of VM "
-            f"{move.vm.vmid} ({move.vm.name}) on {move.vm.node} from {storage} to {move.target.storage}"
-            + (f" as {disk_format}" if disk_format else "")
+            f"Moving disk {move.disk.key} ({move.disk.volid}) of VM {move.vm.vmid} ({move.vm.name}) on {move.vm.node} "
+            + move.describe()
         )
     if keep_source:
         print("The source volumes are kept as unused disks of their VM")
@@ -160,7 +175,9 @@ def evacuate(
         _check_sources_freed(proxmox, sources, moved, left)
     if failed:
         logging.error("Move failed for disk(s): %s", _disk_ids(failed))
-    if _log_disks_left(storage, left) or failed:
+    incomplete = _log_disks_left(storage, left)
+    _print_summary(storage, plan, (moved, failed), left, keep_source, dry_run)
+    if incomplete or failed:
         sys.exit(1)
 
 
@@ -203,6 +220,13 @@ def _volume_name(volid):
     """The name of a volume without its storage and its base image: a linked clone volume is listed as
     local:9000/base-9000-disk-0.qcow2/100/vm-100-disk-0.qcow2 on a directory storage, local-lvm:vm-100-disk-0 on LVM"""
     return volid.split(":", 1)[-1].rsplit("/", 1)[-1]
+
+
+def _volid_format(volid):
+    """The format of a volume from the extension of its name, empty when it has none: a block storage (LVM, ZFS,
+    Ceph) names its raw volumes without extension"""
+    extension = _volume_name(volid).rsplit(".", 1)
+    return extension[1] if len(extension) == 2 and extension[1] in ("raw", "qcow2", "vmdk") else ""
 
 
 def _images(proxmox, source, fatal=True):
@@ -327,7 +351,12 @@ def _select_vm_disks(vm, disks, volumes, kinds, keep_source, left):
         volume = volumes.get(_volume_name(disk.volid))
         # The full size of the disk, from its config: a storage lists the space a sparse or thin volume uses, which
         # grows up to that size on the target. The listing is only read for a disk without size, an unused one
-        move = DiskMove(vm, disk, disk.size or (volume.size if volume else 0))
+        move = DiskMove(
+            vm,
+            disk,
+            disk.size or (volume.size if volume else 0),
+            source_format=volume.format if volume and volume.format else _volid_format(disk.volid),
+        )
         if disk.unused and not include_unused:
             logging.info("Disk %s of VM %s (%s) is unused, use --include-unused to move it", disk.key, vm.vmid, vm.name)
         # Proxmox generates it from the VM config, it holds nothing to keep: left without failing the evacuation
@@ -421,7 +450,7 @@ def _check_vm_privilege(moves, allowed):
 def _find_targets(proxmox, name, shared, patterns, nodes, allowed, disk_format=None):
     """The storages that can hold the disks: of the kind given by shared (local or shared, any if None), available
     on an online node, one of nodes when given, holding VM disks, where allowed tells the user can allocate, and
-    storing disk_format when given"""
+    storing disk_format when given. The formats of the candidates are returned along, by node then by storage name"""
     # A disk only goes to a storage of the node of its VM: the storages of the other nodes are not even considered
     candidates = [
         s
@@ -430,7 +459,8 @@ def _find_targets(proxmox, name, shared, patterns, nodes, allowed, disk_format=N
     ]
     if patterns:
         candidates = _matching(candidates, name, patterns)
-    formats = _target_formats(proxmox, candidates) if disk_format else {}
+    # Read without --format too: they tell the format of the moved disks
+    formats = _target_formats(proxmox, candidates, disk_format is not None)
     targets = []
     explicit = bool(patterns)
     for storage in {(s.node, s.storage): s for s in candidates}.values():
@@ -449,18 +479,24 @@ def _find_targets(proxmox, name, shared, patterns, nodes, allowed, disk_format=N
         # A storage with nothing to move needs no target: the disks that can't be placed are reported later
         logging.warning("No target storage available")
     logging.debug("Target storages: %s", sorted({s.storage for s in targets}))
-    return targets
+    return targets, formats
 
 
-def _target_formats(proxmox, storages):
+def _target_formats(proxmox, storages, needed):
     """The formats of the VM disk images each storage stores, by node then by storage name, None for a node they can't
-    be read on: Proxmox moves a disk to a format its target doesn't store in the default format of the target"""
+    be read on: Proxmox moves a disk to a format its target doesn't store in the default format of the target. Not
+    needed, they are only displayed: a failure is no warning"""
     formats = {}
     for node in sorted({storage.node for storage in storages}):
         try:
             formats[node] = proxmox.storage_formats(node)
         except proxmoxer.core.ResourceException as e:
-            logging.warning("Can't read the disk formats of the storages of node %s: %s", node, e)
+            logging.log(
+                logging.WARNING if needed else logging.DEBUG,
+                "Can't read the disk formats of the storages of node %s: %s",
+                node,
+                e,
+            )
             formats[node] = None
     logging.debug("Disk formats of the target storages: %s", formats)
     return formats
@@ -473,9 +509,21 @@ def _format_reason(formats, storage, disk_format):
         return "has unknown disk formats"
     if storage.storage not in node_formats:
         return "is not listed on its node, its disk formats are unknown"
-    if disk_format not in node_formats[storage.storage]:
+    if disk_format not in node_formats[storage.storage].supported:
         return f"does not store {disk_format} disks"
     return None
+
+
+def _target_disk_format(move, formats, disk_format):
+    """The format Proxmox writes the disk in on its target: the asked one, else the one of the source, when the target
+    stores it, else the default one of the target. Empty when the formats of the target are unknown"""
+    target = (formats.get(move.target.node) or {}).get(move.target.storage)
+    wanted = disk_format or move.source_format
+    if target is None:
+        return disk_format or ""
+    if wanted in target.supported or not target.default:
+        return wanted
+    return target.default
 
 
 def _not_a_target(storage, shared):
@@ -663,7 +711,7 @@ def _move_plan(proxmox, plan, reserves, left, keep_source, disk_format, dry_run,
         if not dry_run and not _target_has_room(proxmox, move, reserves):
             left["unplaced"].append(move)
             continue
-        print(f"Move disk {move.disk.key} of VM {vm.vmid} ({vm.name}) to {move.target.storage}")
+        print(f"Move disk {move.disk.key} of VM {vm.vmid} ({vm.name}) {move.describe()}")
         if dry_run:
             print("Dry run, skipping move")
             continue
@@ -719,6 +767,41 @@ _LEFT_REASONS = {
     "tpm_running": "TPM state(s) of running VM(s), which need the VM stopped",
     "offline": "disk(s) of VM(s) on a node not online",
 }
+
+
+def _print_summary(name, plan, results, left, keep_source, dry_run):
+    """Print what was done at the end: the moved disks, the failed ones and the ones left on the storage by reason.
+    results holds the moved and the failed moves. The errors were logged along the way, this sums them up"""
+    moved, failed = results
+    print(f"Summary of the evacuation of storage {name}:")
+    if dry_run:
+        print(f"  Dry run, nothing moved: {_count(plan)} planned")
+        done = plan
+    else:
+        print(f"  Moved: {_count(moved)}")
+        done = moved
+    for move in done:
+        print(f"    {move} {move.describe()}")
+    if not dry_run and done:
+        if keep_source:
+            print("    The source volumes are kept as unused disks of their VM")
+        else:
+            print("    The source volumes are deleted")
+    if failed:
+        print(f"  Failed: {_count(failed)}")
+        for move in failed:
+            print(f"    {move} {move.describe()}")
+    # The VMs of an offline node are counted, not their disks: no total
+    if any(left.values()):
+        print("  Left on the storage:")
+        for reason, moves in left.items():
+            if moves:
+                print(f"    {_LEFT_REASONS[reason]}: {_disk_ids(moves)}")
+
+
+def _count(moves):
+    """The number of disks of moves and their size"""
+    return f"{len(moves)} disk(s), {naturalsize(sum(move.size for move in moves), binary=True)}"
 
 
 def _log_disks_left(name, left):

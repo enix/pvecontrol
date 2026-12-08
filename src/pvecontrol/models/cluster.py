@@ -1,6 +1,7 @@
 import logging
 import fnmatch
 import sys
+from dataclasses import dataclass, field
 
 from proxmoxer import ProxmoxAPI
 from proxmoxer.core import AuthenticationError, ResourceException
@@ -426,8 +427,9 @@ class PVECluster:
         return False
 
     def storage_formats(self, node):
-        """The formats of the VM disk images each storage of a node stores, by storage name, as Proxmox computes them
-        from the storage plugin and its config (an LVM storage stores qcow2 with snapshot-as-volume-chain). Not cached.
+        """The formats of the VM disk images each storage of a node stores, and its default one, by storage name, as
+        Proxmox computes them from the storage plugin and its config (an LVM storage stores qcow2 with
+        snapshot-as-volume-chain). Not cached.
 
         Only the storages the user holds Datastore.Audit or Datastore.AllocateSpace on are listed.
         """
@@ -445,14 +447,23 @@ class PVECluster:
         return self._backup_jobs
 
 
+@dataclass
+class StorageFormats:
+    """The formats of the VM disk images a storage stores, and the one Proxmox writes when no format is asked or the
+    asked one is not stored"""
+
+    supported: set = field(default_factory=set)
+    default: str = ""
+
+
 def _supported_formats(storage):
     """The formats of a storage of nodes/{node}/storage?format=1: {"default": "raw", "supported": ["raw"]} in formats,
     [{"raw": 1}, "raw"] in format, the older form"""
     if storage.get("formats"):
-        return set(storage["formats"].get("supported", []))
+        return StorageFormats(set(storage["formats"].get("supported", [])), storage["formats"].get("default", ""))
     if storage.get("format"):
-        return set(storage["format"][0])
-    return set()
+        return StorageFormats(set(storage["format"][0]), storage["format"][1])
+    return StorageFormats()
 
 
 def _connection_error_message(host, timeout, auth, error):
