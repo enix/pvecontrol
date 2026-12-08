@@ -89,6 +89,7 @@ Four layers, top to bottom. Each command builds a `PVECluster` from the config, 
 
 - **Commits** follow the Angular convention (`type(scope): subject`) because releases and the CHANGELOG are generated from them. Allowed types: `build`, `chore`, `ci`, `docs`, `feat`, `fix`, `perf`, `style`, `refactor`, `test`. `feat` bumps minor, `fix` / `perf` bump patch.
 - **Branches**: `<type>/<kebab-description>` with the same types (`feat/vm-lock`, `docs/claude-md`).
+- **Specifications**: every specification, study or implementation plan written before or during a feature goes in `docs/specs/<kebab-description>.md`, named after the branch description (`feat/vm-migrate-multiple` → `docs/specs/vm-migrate-multiple.md`), never at the root of `docs/` nor elsewhere. It opens with a `# Title: specification` heading and a `Written on YYYY-MM-DD, ...` line, and is committed on the feature branch with the code. Update it when a decision changes during the work (`Decided on YYYY-MM-DD: ...`), and refer to another spec by its full path (`docs/specs/node-ha-maintenance.md`).
 - `main` is protected: every change goes through a PR with a review. Releases are triggered manually from `main` via the "Release New version" workflow.
 - Code, comments, docstrings, commit messages and docs are in English.
 - Formatting is black (120 columns). Pylint runs with the exceptions listed in `pyproject.toml`; do not add new `# pylint: disable` comments without a reason, and remove the `FIXME`-tagged ones when you touch that code.

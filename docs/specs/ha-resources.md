@@ -1,6 +1,6 @@
 # HA resources and affinity rules: study and implementation plan
 
-Written on 2026-11-21, on top of the node HA maintenance work (`docs/node-ha-maintenance.md`), in the same PR.
+Written on 2026-11-21, on top of the node HA maintenance work (`docs/specs/node-ha-maintenance.md`), in the same PR.
 
 ## Context
 
