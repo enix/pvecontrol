@@ -320,14 +320,16 @@ class LocalStorageTestcase(StorageEvacuateTestcase):
 
     def test_nothing_to_move(self):
         # local-lvm of pve-devel-2 holds no disk: no target needed
-        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-2", "nope"])
+        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-2", "-t", "nope"])
         assert result.exit_code == 0
         assert calls == []
         assert self._logged("No disk to move")
 
     def test_ignore_kind(self):
         # From local-lvm to the shared ceph, which has the most room
-        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1", "--ignore-kind", "ceph", "local-dir"])
+        result, calls = self._evacuate(
+            ["local-lvm", "--node", "pve-devel-1", "--ignore-kind", "-t", "ceph", "-t", "local-dir"]
+        )
         assert result.exit_code == 0, result.output
         assert {storage for _, _, storage, _ in calls} == {"ceph"}
         assert len(calls) == 2
@@ -337,13 +339,15 @@ class LocalStorageTestcase(StorageEvacuateTestcase):
     def test_targets_of_other_nodes_ignored(self):
         # local-zfs of pve-devel-2 is out of --node: no warning about it, whatever its status
         next(s for s in self.cluster.storages if (s.node, s.storage) == ("pve-devel-2", "local-zfs")).status = "unknown"
-        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1", "local-zfs"])
+        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1", "-t", "local-zfs"])
         assert result.exit_code == 0, result.output
         assert len(calls) == 2
         assert not self._logged("Target storage local-zfs on node pve-devel-2")
 
     def test_explicit_target_of_other_kind(self):
-        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1", "ceph", "local-dir", "local-lvm"])
+        result, calls = self._evacuate(
+            ["local-lvm", "--node", "pve-devel-1", "-t", "ceph", "-t", "local-dir", "-t", "local-lvm"]
+        )
         assert result.exit_code == 1
         assert calls == []
         assert self._logged("Target storage ceph on node pve-devel-1 is shared, the source storage is local")
@@ -405,7 +409,7 @@ class SharedStorageTestcase(StorageEvacuateTestcase):
 
     def test_ignore_kind_to_local(self):
         self.cluster.get_vm(102).hastate = "started"
-        result, calls = self._evacuate(["ceph", "--ignore-kind", "local-*"])
+        result, calls = self._evacuate(["ceph", "--ignore-kind", "-t", "local-*"])
         assert result.exit_code == 0, result.output
         # local-lvm (90 GiB free) has more room than local-zfs (50 GiB free) on both nodes
         assert calls == [(101, "scsi0", "local-lvm", True), (102, "virtio0", "local-lvm", True)]
@@ -413,7 +417,7 @@ class SharedStorageTestcase(StorageEvacuateTestcase):
         assert not self._logged("VM 101 (vm-101) is managed by HA")
 
     def test_other_kind_without_ignore_kind(self):
-        result, calls = self._evacuate(["ceph", "local-*"])
+        result, calls = self._evacuate(["ceph", "-t", "local-*"])
         assert result.exit_code == 1
         assert calls == []
         assert self._logged("Target storage local-lvm on node pve-devel-1 is local, the source storage is shared")
@@ -442,16 +446,23 @@ class SharedStorageTestcase(StorageEvacuateTestcase):
         assert not self._logged("still on storage")
 
     def test_targets(self):
-        result, calls = self._evacuate(["ceph", "nfs2", "nope"])
+        result, calls = self._evacuate(["ceph", "-t", "nfs2", "-t", "nope"])
         assert result.exit_code == 0
         assert {storage for _, _, storage, _ in calls} == {"nfs2"}
         assert self._logged("No storage match the pattern nope")
+
+    def test_positional_target_refused(self):
+        with patch("pvecontrol.actions.storage.PVECluster.create_from_config") as create:
+            result = CliRunner().invoke(evacuate, ["ceph", "nfs2"], obj={"args": SimpleNamespace(cluster="test")})
+        assert result.exit_code == 2
+        assert "Got unexpected extra argument (nfs2)" in result.output
+        create.assert_not_called()
 
     def test_target_pattern(self):
         # nfs (900 GiB free) keeps 20 GiB of room, nfs2 (500 GiB free) none: the 20 GiB disk of VM 101 fills nfs,
         # the shared room is accounted once whatever the node of the VM, the 30 GiB disk of VM 102 fits nowhere
         self.cluster.config["storage"]["diskminimum"] = 880 * GIB
-        result, calls = self._evacuate(["ceph", "nfs*"])
+        result, calls = self._evacuate(["ceph", "-t", "nfs*"])
         assert result.exit_code == 1
         assert calls == [(101, "scsi0", "nfs", True)]
         assert self._logged("not fully evacuated, no target storage for disk(s): 102/virtio0")
@@ -459,7 +470,7 @@ class SharedStorageTestcase(StorageEvacuateTestcase):
     def test_thin_ignore_reserve(self):
         # nfs is thin provisioned: without its reserve, it has room for both disks; nfs2 preallocates its volumes
         self.cluster.config["storage"]["diskminimum"] = 880 * GIB
-        result, calls = self._evacuate(["ceph", "nfs*", "--thin-ignore-reserve"])
+        result, calls = self._evacuate(["ceph", "-t", "nfs*", "--thin-ignore-reserve"])
         assert result.exit_code == 0, result.output
         assert calls == [(101, "scsi0", "nfs", True), (102, "virtio0", "nfs", True)]
         assert self._logged("Storage nfs is thin provisioned, its reserve is ignored")
@@ -468,7 +479,7 @@ class SharedStorageTestcase(StorageEvacuateTestcase):
     def test_thin_ignore_reserve_without_storage_config(self):
         self.storage_configs = None
         self.cluster.config["storage"]["diskminimum"] = 880 * GIB
-        result, calls = self._evacuate(["ceph", "nfs*", "--thin-ignore-reserve"])
+        result, calls = self._evacuate(["ceph", "-t", "nfs*", "--thin-ignore-reserve"])
         assert result.exit_code == 1
         assert calls == [(101, "scsi0", "nfs", True)]
         assert self._logged("Can't read the storage configuration, the reserve is kept on every target")
@@ -641,7 +652,7 @@ class FormatTestcase(StorageEvacuateTestcase):
 
     def test_format_not_stored_by_target(self):
         # local-lvm (lvmthin) and local-zfs store raw disks only
-        result, calls = self._evacuate(["ceph", "--ignore-kind", "--format", "qcow2", "local-*", "nfs2"])
+        result, calls = self._evacuate(["ceph", "--ignore-kind", "--format", "qcow2", "-t", "local-*", "-t", "nfs2"])
         assert result.exit_code == 0, result.output
         assert {storage for _, _, storage, _ in calls} == {"nfs2"}
         assert self._logged("Target storage local-lvm on node pve-devel-1 does not store qcow2 disks")
@@ -650,7 +661,7 @@ class FormatTestcase(StorageEvacuateTestcase):
     def test_format_unreadable(self):
         # VM 102 is on pve-devel-2: no target with a known format there
         self.formats_unavailable = ("pve-devel-2",)
-        result, calls = self._evacuate(["ceph", "--format", "vmdk", "nfs"])
+        result, calls = self._evacuate(["ceph", "--format", "vmdk", "-t", "nfs"])
         assert result.exit_code == 1
         assert calls == [(101, "scsi0", "nfs", True)]
         assert self._logged("Can't read the disk formats of the storages of node pve-devel-2")
@@ -666,7 +677,7 @@ class FormatTestcase(StorageEvacuateTestcase):
         assert (
             "Move disk scsi0 of VM 101 (vm-101) from ceph (qcow2, 20.0 GiB) to nfs (qcow2, 20.0 GiB)" in result.output
         )
-        result, _ = self._evacuate(["ceph", "--dry-run", "--ignore-kind", "local-lvm", "local-zfs"])
+        result, _ = self._evacuate(["ceph", "--dry-run", "--ignore-kind", "-t", "local-lvm", "-t", "local-zfs"])
         assert result.exit_code == 0, result.output
         assert "from ceph (qcow2, 20.0 GiB) to local-lvm (raw, 20.0 GiB)" in result.output
 
@@ -711,7 +722,7 @@ class PrivilegesTestcase(StorageEvacuateTestcase):
 
     def test_target_privilege(self):
         self.permissions = {"/": {"VM.Config.Disk": 1}, "/storage/nfs2": {"Datastore.AllocateSpace": 1}}
-        result, calls = self._evacuate(["ceph", "nfs*"])
+        result, calls = self._evacuate(["ceph", "-t", "nfs*"])
         assert result.exit_code == 0, result.output
         assert {storage for _, _, storage, _ in calls} == {"nfs2"}
         assert self._logged("Target storage nfs on node pve-devel-1 needs the Datastore.AllocateSpace privilege")
@@ -751,7 +762,7 @@ class SharedStorageChangesTestcase(StorageEvacuateTestcase):
                 if storage.storage == "nfs":
                     storage.disk = 990 * GIB - 20 * GIB
 
-        result, calls = self._evacuate(["ceph", "nfs"], refresh=refresh)
+        result, calls = self._evacuate(["ceph", "-t", "nfs"], refresh=refresh)
         assert result.exit_code == 1
         assert [vmid for vmid, *_ in calls] == [101]
         assert self._logged(
@@ -766,7 +777,7 @@ class SharedStorageChangesTestcase(StorageEvacuateTestcase):
                 if storage.storage == "nfs":
                     storage.disk = 990 * GIB
 
-        result, calls = self._evacuate(["ceph", "nfs"], refresh=refresh)
+        result, calls = self._evacuate(["ceph", "-t", "nfs"], refresh=refresh)
         assert result.exit_code == 1
         assert calls == []
         assert self._logged("Target storage nfs has 10.0 GiB free now, not enough for disk scsi0 of VM 101")
@@ -833,7 +844,7 @@ class SharedStorageChangesTestcase(StorageEvacuateTestcase):
         # nfs is missing from /storage: its preallocation is unknown, its reserve is kept
         self.storage_configs = [config for config in STORAGE_CONFIGS if config["storage"] != "nfs"]
         self.cluster.config["storage"]["diskminimum"] = 880 * GIB
-        result, calls = self._evacuate(["ceph", "nfs*", "--thin-ignore-reserve"])
+        result, calls = self._evacuate(["ceph", "-t", "nfs*", "--thin-ignore-reserve"])
         assert result.exit_code == 1
         assert calls == [(101, "scsi0", "nfs", True)]
         assert self._logged("Storage nfs is not in the storage configuration, its reserve is kept")

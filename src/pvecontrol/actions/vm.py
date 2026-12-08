@@ -9,7 +9,7 @@ import proxmoxer.core
 from pvecontrol.actions import migration
 from pvecontrol.utils import confirm, exit_if_task_failed, print_task
 from pvecontrol.cli import ResourceGroup, VmidRangeType, task_related_command, vm_selection_options
-from pvecontrol.cli import migration_related_command, target_option
+from pvecontrol.cli import migration_related_command, node_target_option
 from pvecontrol.models.vm import PVEVm, VmStatus, COLUMNS
 from pvecontrol.models.cluster import PVECluster
 
@@ -27,7 +27,7 @@ def root():
 
 @root.command()
 @click.argument("vmids", metavar="[VMID|FIRST-LAST]...", nargs=-1, type=VmidRangeType())
-@target_option
+@node_target_option
 @migration_related_command
 @vm_selection_options(COLUMNS)
 @click.pass_context

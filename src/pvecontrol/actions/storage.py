@@ -11,7 +11,7 @@ from pvecontrol.models.storage import PVEStorage, StorageShared, COLUMNS
 from pvecontrol.models.vm import VmStatus, vm_selected, COLUMNS as VM_COLUMNS
 from pvecontrol.models.volume import PVEVolume
 from pvecontrol.models.cluster import PVECluster
-from pvecontrol.cli import ResourceGroup, filter_option
+from pvecontrol.cli import ResourceGroup, filter_option, target_option
 from pvecontrol.utils import confirm, print_task
 
 
@@ -52,7 +52,11 @@ class DiskMove:
 
 @root.command()
 @click.argument("storage", required=True)
-@click.argument("target", nargs=-1)
+@target_option(
+    "STORAGE",
+    "Target storage, a name or a glob pattern (can be set multiple times, by default every other storage of the same "
+    "kind, local or shared)",
+)
 @click.option(
     "--node",
     "nodes",
