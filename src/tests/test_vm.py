@@ -350,3 +350,36 @@ class PVEVmListFilterTestcase(PVEControlTestcase):
         result, _ = self._list("--filter", "name", "(")
         assert result.exit_code == 2
         assert "invalid regular expression: '('" in result.output
+
+
+class PVEVmStoragesTestcase(PVEControlTestcase):
+    """The storages a VM needs on a node to run there"""
+
+    CONFIG = {
+        "scsi0": "ceph:vm-100-disk-0,size=32G",
+        "virtio1": "local-lvm:vm-100-disk-1,size=8G",
+        "efidisk0": "local-lvm:vm-100-disk-2,size=1M",
+        "unused0": "nfs:100/vm-100-disk-3.qcow2",
+        "ide2": "local:vm-100-cloudinit,media=cdrom",
+        "ide0": "isos:iso/debian.iso,media=cdrom,size=600M",
+        "ide1": "none,media=cdrom",
+        "sata0": "cdrom,media=cdrom",
+        "sata1": "/dev/disk/by-id/ata-disk,size=100G",
+        "vmstate": "hibernate:vm-100-state-suspend-2026-12-08",
+        "net0": "virtio=00:00:00:00:00:00,bridge=vmbr0",
+    }
+
+    def _build_fixtures(self):
+        super()._build_fixtures()
+        self.vms[0] = fake_vm(100, self.nodes[0], config=self.CONFIG)
+
+    def test_storages(self):
+        vm = self.cluster.get_vm(100)
+        with patch.object(type(vm), "config", self.CONFIG):
+            assert vm.storages == ["ceph", "hibernate", "isos", "local", "local-lvm", "nfs"]
+
+    def test_storage_available(self):
+        assert self.cluster.is_storage_available("pve-devel-1", "s3")
+        assert not self.cluster.is_storage_available("pve-devel-1", "local")
+        self.cluster.storages[0].status = "unknown"
+        assert not self.cluster.is_storage_available(self.cluster.storages[0].node, "s3")

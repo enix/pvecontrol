@@ -14,7 +14,7 @@ from pvecontrol.models.node import NodeStatus
 from pvecontrol.models.task import PVETask
 from pvecontrol.models.vm import PVEVm
 from tests.fixtures.api import fake_ha_manager_status, fake_vm
-from tests.testcase import PVEControlTestcase, fake_current_lock
+from tests.testcase import PVEMigrationTestcase, fake_current_lock
 
 MAINTENANCE_URL = re.compile(r"https://host:8006/api2/json/nodes/[^/]+/maintenance")
 UPID = "UPID:pve-devel-1:00001234:00005678:6AE38CD2:qmigrate:100:root@pam:"
@@ -31,7 +31,7 @@ def fake_migrate(errors=None):
     return migrate
 
 
-class EvacuateBaseTestcase(PVEControlTestcase):
+class EvacuateBaseTestcase(PVEMigrationTestcase):
     """pve-devel-1 hosts VM 100 (running) and VM 101 (stopped)"""
 
     def _build_fixtures(self):
@@ -44,6 +44,7 @@ class EvacuateBaseTestcase(PVEControlTestcase):
         return config
 
     def _post_setup(self):
+        super()._post_setup()
         # The HA state of the targets is read lazily, while the api is mocked
         _ = self.cluster.node_ha_states
 
@@ -119,6 +120,13 @@ class EvacuateTestcase(EvacuateBaseTestcase):
         assert result.exit_code == 0
         assert calls == {100: ("pve-devel-3", True, False)}
         assert any("No node match the pattern nope, skipping" in msg for msg in log.output)
+
+    def test_target_without_the_storage_skipped(self):
+        # The local storage of the VM disks is unknown on pve-devel-2: pve-devel-3 takes the VM
+        next(s for s in self.cluster.storages if s.node == "pve-devel-2" and s.storage == "local").status = "unknown"
+        result, calls = self._evacuate(["pve-devel-1", "--online"])
+        assert result.exit_code == 0
+        assert calls == {100: ("pve-devel-3", True, False)}
 
     def test_positional_target_refused(self):
         result, calls = self._evacuate(["pve-devel-1", "pve-devel-3", "--online"])
@@ -632,10 +640,11 @@ class EvacuateLeavingHaMaintenanceTestcase(EvacuateHaMaintenanceBaseTestcase):
         assert migrated == [105]
 
 
-class EvacuateNoCapacityTestcase(PVEControlTestcase):
+class EvacuateNoCapacityTestcase(PVEMigrationTestcase):
     """Default test config reserves more memory than any node has"""
 
     def _post_setup(self):
+        super()._post_setup()
         _ = self.cluster.node_ha_states
 
     def test_no_target_for_vms(self):

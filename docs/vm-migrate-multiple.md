@@ -84,6 +84,11 @@ The VMs are placed greedily, in selection order: each one goes to the first targ
 is left out with a warning and makes the command exit 1. With a single target, every VM goes there as long as it
 fits.
 
+A target must also have every storage of the VM config (disks, unused disks, cloud-init drive, CD-ROM images, state
+of a hibernated VM), local or shared, enabled and `available` in `cluster/resources`: the Proxmox precheck accepts a
+storage that is down on the target, and the migration then fails half way (seen on enix-devel-1 on 2026-12-08, a node
+whose LVM volume group was missing). Added on 2026-12-08 for `node evacuate` too, checked again before each migration.
+
 There is no option to bypass the check, as in `node evacuate`: a deliberate overcommit goes through the `cpufactor` /
 `memoryminimum` of the cluster config.
 

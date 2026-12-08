@@ -167,3 +167,22 @@ class PVEControlTestcase(PVEEmptyClusterTestcase):
         self.responses_get("/api2/json/access/users")
         self.responses_get("/api2/json/access/groups")
         self.responses_get("/api2/json/access/acl")
+
+
+class PVEMigrationTestcase(PVEControlTestcase):
+    """The VMs of the fixtures have their disks on the local storage (DEFAULT_VM_CONFIG), enabled and available on
+    every node. Their configs are read once the cluster is built, while the API is mocked: the migration commands read
+    them to check the storages of the targets"""
+
+    def _build_fixtures(self):
+        super()._build_fixtures()
+        self.storage_resources += [
+            fake_storage_resource("local", node["status"]["name"], shared=0, plugin_type="dir") for node in self.nodes
+        ]
+        for contents in self.storages_contents.values():
+            contents["local"] = []
+
+    def _post_setup(self):
+        super()._post_setup()
+        for vm in self.cluster.vms:
+            _ = vm.config
