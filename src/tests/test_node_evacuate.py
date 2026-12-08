@@ -357,7 +357,7 @@ class EvacuateFilterTestcase(EvacuateBaseTestcase):
         assert list(calls) == [100, 101, 105]
 
     def test_exclude(self):
-        with self.assertLogs("root", level="INFO") as log:
+        with self.assertLogs("root", level="DEBUG") as log:
             result, calls = self._evacuate_all("--exclude", "name", "^vm-100$")
         assert result.exit_code == 0
         assert list(calls) == [101, 105]

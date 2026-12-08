@@ -312,7 +312,7 @@ def _select_disks(proxmox, name, sources, shared, nodes, kinds, keep_source, vm_
             # An excluded VM is left on purpose: it doesn't make the evacuation fail
             if not vm_selected(vm, *vm_filters):
                 if mine:
-                    logging.info("VM %s (%s) is excluded by --filter / --exclude, skipping", vm.vmid, vm.name)
+                    logging.debug("VM %s (%s) is excluded by --filter / --exclude, skipping", vm.vmid, vm.name)
                 referenced.update(mine)
                 continue
             if not proxmox.is_node_online(vm.node):

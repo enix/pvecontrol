@@ -93,7 +93,7 @@ def select_vms(proxmox, vms, filters, excludes, no_skip_stopped, online, named=(
     for vm in vms:
         # An excluded VM is left on purpose: it is not reported
         if not vm_selected(vm, filters, excludes):
-            logging.info("VM %s (%s) is excluded by --filter / --exclude, skipping", vm.vmid, vm.name)
+            logging.debug("VM %s (%s) is excluded by --filter / --exclude, skipping", vm.vmid, vm.name)
             continue
         # The VMs of a node that is not online have an unknown status, and every call to the node fails
         if not proxmox.is_node_online(vm.node):
