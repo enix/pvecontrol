@@ -41,7 +41,7 @@ black . --check --diff # line length 120
 pylint src/            # max line length 150, see disabled checks in pyproject.toml
 ```
 
-CI runs black, pylint and pytest on every PR. All three must pass. Never test against a production cluster; there is no Proxmox instance in CI.
+CI runs black, pylint and pytest on every PR. All three must pass. There is no Proxmox instance in CI: live tests run on a test cluster, never a production one (see the "Ready for review checklist" below).
 
 ## Architecture
 
@@ -85,11 +85,28 @@ Four layers, top to bottom. Each command builds a `PVECluster` from the config, 
 - `src/tests/testcase.py`: `PVEEmptyClusterTestcase` (auth mocked, base routes only) and `PVEControlTestcase` (3 nodes, 5 VMs, an `s3` storage, backups). Extend them through the hooks, never by overriding `setUp`: `_build_fixtures()` to set `self.nodes`, `self.vms`, `self.users`, ... before the route table is built; `_register_routes()` for extra routes; `_cluster_config()` for `cpufactor` / `memoryminimum` / `max_last_backup` / `diskminimum`; `_post_setup()` runs once `self.cluster` exists, with the response mock still active.
 - Pure model tests (`test_user.py`, `test_group.py`, `test_acl.py`, `test_backup_job.py`) need no cluster.
 
+## Development workflow
+
+- **Spec first**: every new feature (`feat`), and any change of a behavior the user can see, starts with its specification. No code, test or refactoring for it is written before the spec exists in `docs/specs/`: when asked to implement such a change and it has none, write the spec first, then the code. Read-only exploration (reading the code, the Proxmox documentation and sources, read-only API calls on a test cluster) is allowed before and while writing the spec.
+- **Where specs live**: every specification, study or implementation plan written before or during a feature goes in `docs/specs/<kebab-description>.md`, named after the branch description (`feat/vm-migrate-multiple` → `docs/specs/vm-migrate-multiple.md`), never at the root of `docs/` nor elsewhere. A new spec opens with a `# Title: specification` heading and a `Written on YYYY-MM-DD, ...` line, and holds at least these sections: context, CLI interface (commands, options, output), behavior and edge cases, out of scope, test plan (mocked tests and live tests). It is committed on the feature branch with the code. Update it when a decision changes during the work (`Decided on YYYY-MM-DD: ...`), and refer to another spec by its full path (`docs/specs/node-ha-maintenance.md`).
+- **Spec approved before code**: once the spec is written, stop and ask the user to review it. The code starts only after the user explicitly approves the spec; a request to implement the feature is not an approval of a spec the user has not seen. When the user asks for changes, update the spec and ask again. A decision that changes the spec during the work goes back through the same approval before the code follows it.
+- **Fixes start with a regression test**: a `fix` needs no spec, but it starts with a pytest test that reproduces the bug and fails; then the fix, which makes it pass.
+- **Tests ship with the code**: every `feat` and `fix` comes with its mocked tests (`src/tests/`) in the same PR.
+- **Docs ship with the code**: the same PR updates the README for any change the user can see, and `AGENTS.md` when the architecture changes or a new gotcha shows up. Never edit `CHANGELOG.md` by hand: semantic-release generates it.
+- **One subject per PR**: don't mix unrelated changes in a branch. A large refactor goes one branch and one PR per phase.
+- **Draft PRs**: every PR is opened as a draft (`gh pr create --draft`), and marked ready for review (`gh pr ready`) only once every item of the checklist below holds.
+- **Ready for review checklist**:
+  - CI is green (black, pylint, pytest).
+  - The code was reviewed by an agent other than the one that did the work: a separate agent or session that did not write the code and starts without its context (a fresh subagent, `/code-review`, another model), never the authoring agent reviewing its own changes. The findings are fixed, or answered when they are wrong; a change pushed after the review goes through a new one.
+  - The change was tested for real on a Proxmox test cluster, never a production one: the mocked suite and CI don't replace it. Run the commands the PR adds or changes, including the failure paths that can be reproduced; when the agent can't reach a test cluster, it asks the user to run them. The PR description lists what was run, on which PVE version, and the result.
+  - The spec in `docs/specs/` matches the final code.
+  - The README and `AGENTS.md` are up to date.
+- **Agent limits**: an agent never merges a PR, never pushes to `main`, and never triggers a release.
+
 ## Conventions
 
 - **Commits** follow the Angular convention (`type(scope): subject`) because releases and the CHANGELOG are generated from them. Allowed types: `build`, `chore`, `ci`, `docs`, `feat`, `fix`, `perf`, `style`, `refactor`, `test`. `feat` bumps minor, `fix` / `perf` bump patch.
 - **Branches**: `<type>/<kebab-description>` with the same types (`feat/vm-lock`, `docs/claude-md`).
-- **Specifications**: every specification, study or implementation plan written before or during a feature goes in `docs/specs/<kebab-description>.md`, named after the branch description (`feat/vm-migrate-multiple` → `docs/specs/vm-migrate-multiple.md`), never at the root of `docs/` nor elsewhere. It opens with a `# Title: specification` heading and a `Written on YYYY-MM-DD, ...` line, and is committed on the feature branch with the code. Update it when a decision changes during the work (`Decided on YYYY-MM-DD: ...`), and refer to another spec by its full path (`docs/specs/node-ha-maintenance.md`).
 - `main` is protected: every change goes through a PR with a review. Releases are triggered manually from `main` via the "Release New version" workflow.
 - Code, comments, docstrings, commit messages and docs are in English.
 - Formatting is black (120 columns). Pylint runs with the exceptions listed in `pyproject.toml`; do not add new `# pylint: disable` comments without a reason, and remove the `FIXME`-tagged ones when you touch that code.
