@@ -105,7 +105,7 @@ pvecontrol node list            # new ha_state column
   - A `ResourceException` (no `Sys.Audit`) gives `NONE` for every node, with a single warning, not one per node.
 - Tests: extend `fake_ha_manager_status()` with `node_status`, `node_request`, `lrm_status` arguments; cover each state,
   no HA, the 403 case and an offline node (no call to the node, see `test_offline_node.py`).
-- README: the column in [Listing resources](../README.md#listing-resources).
+- README: the column in [Listing resources](../../README.md#listing-resources).
 
 ### Phase 2: `node evacuate` skips HA-unavailable targets
 
