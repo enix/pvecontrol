@@ -16,7 +16,7 @@ from pvecontrol.actions.ha import (
 )
 from pvecontrol.models.node import NodeHaState, NodeStatus
 from pvecontrol.models.vm import COLUMNS as VM_COLUMNS
-from pvecontrol.cli import ResourceGroup, migration_related_command, target_option, vm_selection_options
+from pvecontrol.cli import ResourceGroup, migration_related_command, node_target_option, vm_selection_options
 from pvecontrol.models.node import COLUMNS
 from pvecontrol.models.cluster import PVECluster
 
@@ -34,7 +34,7 @@ def root():
 
 @root.command()
 @click.argument("node", required=True)
-@target_option
+@node_target_option
 @migration_related_command
 @vm_selection_options(VM_COLUMNS)
 @click.option(

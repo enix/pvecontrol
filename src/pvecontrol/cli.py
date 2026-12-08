@@ -81,15 +81,16 @@ def migration_related_command(func):
     return func
 
 
-def target_option(func):
-    """The target nodes of a migration, shared by node evacuate and vm migrate"""
-    return click.option(
-        "-t",
-        "--target",
-        metavar="NODE",
-        multiple=True,
-        help="Target node, a name or a glob pattern (can be set multiple times, every other online node by default)",
-    )(func)
+def target_option(metavar, help_text):
+    """The targets of an evacuation or a migration, names or glob patterns, shared by node evacuate, storage evacuate
+    and vm migrate"""
+    return click.option("-t", "--target", metavar=metavar, multiple=True, help=help_text)
+
+
+node_target_option = target_option(
+    "NODE",
+    "Target node, a name or a glob pattern (can be set multiple times, every other online node by default)",
+)
 
 
 def vm_selection_options(columns):

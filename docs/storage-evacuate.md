@@ -91,13 +91,14 @@ Added while iterating on the first version:
 ## Command
 
 ```
-pvecontrol storage evacuate STORAGE [TARGET]... [--node NODE]... [--include-unused] [--include-cloudinit] [--ignore-kind]
+pvecontrol storage evacuate STORAGE [--target STORAGE]... [--node NODE]... [--include-unused] [--include-cloudinit] [--ignore-kind]
     [--keep-source]
     [--filter COLUMN REGEXP]... [--exclude COLUMN REGEXP]... [--format raw|qcow2|vmdk] [--dry-run] [--force]
     [--thin-ignore-reserve] [-f]
 ```
 
-`TARGET` is a storage name or a glob pattern. Without one, every storage meeting the target conditions is a candidate.
+`--target` (`-t`, repeatable) is a storage name or a glob pattern; it was a `TARGET` argument until 2026-12-08, moved
+to an option as in `node evacuate` and `vm migrate`. Without one, every storage meeting the target conditions is a candidate.
 
 ## Behavior
 
