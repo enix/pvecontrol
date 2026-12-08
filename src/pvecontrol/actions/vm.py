@@ -1,11 +1,15 @@
 import logging
 import sys
 
+from types import SimpleNamespace
+
 import click
 import proxmoxer.core
 
+from pvecontrol.actions import migration
 from pvecontrol.utils import confirm, exit_if_task_failed, print_task
-from pvecontrol.cli import ResourceGroup, migration_related_command, task_related_command
+from pvecontrol.cli import ResourceGroup, VmidRangeType, task_related_command, vm_selection_options
+from pvecontrol.cli import migration_related_command
 from pvecontrol.models.vm import PVEVm, VmStatus, COLUMNS
 from pvecontrol.models.cluster import PVECluster
 
@@ -22,59 +26,54 @@ def root():
 
 
 @root.command()
-@click.argument("vmid", type=int)
+@click.argument("vmids", metavar="[VMID|FIRST-LAST]...", nargs=-1, type=VmidRangeType())
 @click.option(
     "-t",
     "--target",
-    metavar="NODEID",
-    required=True,
-    help="ID of the target node",
+    "targets",
+    metavar="NODE",
+    multiple=True,
+    help="Target node, a glob pattern (can be set multiple times, every online node by default)",
 )
 @migration_related_command
+@vm_selection_options(COLUMNS)
 @click.pass_context
-def migrate(ctx, vmid, target, online, follow, wait, dry_run):
-    """Migrate VMs in the cluster"""
+def migrate(ctx, vmids, targets, **options):
+    """Migrate VMs to one or multiple target nodes
+
+    The VMs are given by VMID, by inclusive range of VMIDs FIRST-LAST, and by --filter, and they are placed on the
+    targets with enough room for them, as node evacuate does.
+    """
+    options = SimpleNamespace(**options)
+    if not vmids and not options.filters:
+        raise click.UsageError("Give the VMs to migrate: VMIDs, ranges of VMIDs or --filter")
 
     proxmox = PVECluster.create_from_config(ctx.obj["args"].cluster)
     logging.debug("ARGS: %s", ctx.obj["args"])
-    vmid = int(vmid)
-    target = str(target)
+    vms = _vms_given(proxmox, vmids)
+    targets = migration.find_targets(proxmox, targets)
+    named = {first for first, last in vmids if last is None}
+    migration.migrate_vms(proxmox, vms, targets, options, "VM(s) not migrated", named)
 
-    vm = proxmox.get_vm(vmid)
-    logging.debug("Source vm: %s", vm)
-    if not vm:
-        logging.error("Source VM %s not found", vmid)
-        sys.exit(1)
-    _exit_if_node_offline(proxmox, vm)
-    node = proxmox.find_node(vm.node)
-    if not node:
-        logging.error("Source node %s does not exist", vm.node)
-        sys.exit(1)
-    logging.debug("Source node: %s", node)
 
-    target_node = proxmox.find_node(target)
-    if not target_node:
-        logging.error("Target node %s does not exist", target)
-        sys.exit(1)
-    if not target_node.online:
-        logging.error("Target node %s is not online", target_node.node)
-        sys.exit(1)
-
-    try:
-        # PVE refuses to migrate a locked VM (backup, snapshot...) with a bare HTTP 500
-        if vm.current_lock():
-            logging.error(
-                "VM %s (%s) is locked (%s), it can't be migrated until the lock is released", vmid, vm.name, vm.lock
-            )
-            sys.exit(1)
-        upid = vm.migrate(target_node.node, online, dry_run=dry_run)
-    except proxmoxer.core.ResourceException as e:
-        logging.error("Error migrating VM %s: %s", vmid, e)
-        sys.exit(1)
-    if dry_run:
-        print("Dry run, skipping migration")
-        return
-    _follow_task(proxmox, upid, follow, wait)
+def _vms_given(proxmox, vmids):
+    """The VMs of the VMIDs and ranges, in the order given, every VM without any. Exit 1 when a VMID given alone
+    doesn't exist"""
+    if not vmids:
+        return sorted(proxmox.vms, key=lambda vm: vm.vmid)
+    vms = {}
+    for first, last in vmids:
+        if last is None:
+            vm = proxmox.get_vm(first)
+            if not vm:
+                logging.error("Source VM %s not found", first)
+                sys.exit(1)
+            vms.setdefault(vm.vmid, vm)
+            continue
+        for vm in sorted(proxmox.vms, key=lambda vm: vm.vmid):
+            if first <= vm.vmid <= last:
+                vms.setdefault(vm.vmid, vm)
+    return list(vms.values())
 
 
 @root.command()

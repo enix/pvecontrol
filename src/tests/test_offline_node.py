@@ -232,7 +232,6 @@ class OfflineNodeTestcase(PVEControlTestcase):
             ["vm", "stop", "300", "--force"],
             ["vm", "shutdown", "300", "--force"],
             ["vm", "unlock", "300", "--force"],
-            ["vm", "migrate", "300", "--target", "pve-devel-1"],
         ]:
             with patch("pvecontrol.actions.vm.PVECluster.create_from_config", return_value=self.cluster):
                 with self.assertLogs(level="ERROR") as logs:
@@ -240,9 +239,28 @@ class OfflineNodeTestcase(PVEControlTestcase):
             assert result.exit_code == 1, args
             assert f"is on node {OFFLINE_NODE}, which is not online" in "\n".join(logs.output), args
 
+    def test_migrate_from_offline_node_refused(self):
+        with patch("pvecontrol.actions.vm.PVECluster.create_from_config", return_value=self.cluster):
+            with self.assertLogs(level="WARNING") as logs:
+                result = CliRunner().invoke(pvecontrol, ["-c", "name", "vm", "migrate", "300", "--online"])
+        assert result.exit_code == 1
+        output = "\n".join(logs.output)
+        assert f"VM 300 (vm-300) is on node {OFFLINE_NODE}, which is not online, skipping" in output
+        assert "VM(s) not migrated, source node not online for VM(s): 300" in output
+
+    def test_migrate_to_offline_target_refused(self):
+        with patch("pvecontrol.actions.vm.PVECluster.create_from_config", return_value=self.cluster):
+            with self.assertLogs(level="WARNING") as logs:
+                result = CliRunner().invoke(
+                    pvecontrol, ["-c", "name", "vm", "migrate", "100", "--online", "--target", OFFLINE_NODE]
+                )
+        assert result.exit_code == 1
+        output = "\n".join(logs.output)
+        assert f"Target node {OFFLINE_NODE} is not online, skipping" in output
+        assert "VM(s) not migrated, no target for VM(s): 100" in output
+
     def test_vm_actions_to_offline_target_refused(self):
         for args, error in [
-            (["vm", "migrate", "100", "--target", OFFLINE_NODE], f"Target node {OFFLINE_NODE} is not online"),
             (
                 ["vm", "restore", "999", "--target", OFFLINE_NODE, "--archive", "s3:backup/vzdump.vma.zst"],
                 f"Target node {OFFLINE_NODE} does not exist or is not online",
