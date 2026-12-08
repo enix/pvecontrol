@@ -12,7 +12,16 @@ COLUMNS = ["vmid", "name", "status", "ha_state", "lock", "node", "cpus", "maxmem
 # The config keys of the volumes of a VM: disks, EFI vars, TPM state and the unused disks
 DISK_KEY = re.compile(r"(ide|sata|scsi|virtio)\d+|efidisk0|tpmstate0|unused\d+")
 # A cloud-init drive Proxmox generates, as PVE::QemuServer::drive_is_cdrom() tells it from an ISO image
-CLOUDINIT_VOLUME = re.compile(r"vm-\d+-cloudinit")
+# The name of the cloud-init drive Proxmox generates, a file on a directory storage
+CLOUDINIT_VOLUME = re.compile(r"vm-\d+-cloudinit(\.\w+)?")
+
+
+def is_cloudinit_volume(volid):
+    """Tell whether a volume is a cloud-init drive, from its name without its storage nor its directory: a storage
+    may be named like one"""
+    return bool(CLOUDINIT_VOLUME.fullmatch(volid.split(":", 1)[-1].rsplit("/", 1)[-1]))
+
+
 SIZE_UNITS = {"K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
 
 
@@ -56,7 +65,7 @@ class VmDisk:
     @property
     def cloudinit(self):
         """A cloud-init drive, which Proxmox generates from the VM config"""
-        return bool(CLOUDINIT_VOLUME.search(self.volid))
+        return is_cloudinit_volume(self.volid)
 
 
 @dataclass(eq=False)
@@ -124,7 +133,7 @@ class PVEVm(PVEVmData):
             # "none" (an empty drive), "cdrom" (the host drive) and /dev paths are not volumes of a storage
             if ":" not in volid:
                 continue
-            if "media=cdrom" in options and not CLOUDINIT_VOLUME.search(volid):
+            if "media=cdrom" in options and not is_cloudinit_volume(volid):
                 continue
             size = next((option.split("=", 1)[1] for option in options if option.startswith("size=")), None)
             disks.append(VmDisk(key, volid, parse_size(size)))
@@ -182,12 +191,15 @@ class PVEVm(PVEVmData):
         upid = self._api.nodes(self.node).qemu(self.vmid).migrate.post(**options)
         return upid
 
-    def read_config(self):
+    def read_config(self, current=False):
         """Read the config of the VM from its node now, and its lock with it.
 
         The config is cached on first use: it may have changed since, a disk moved or a lock set by a backup job.
+        Proxmox gives the config with its pending changes applied, or the current one, the one a running VM uses, with
+        current.
         """
-        self._config = self._api.nodes(self.node).qemu(self.vmid).config.get()
+        options = {"current": 1} if current else {}
+        self._config = self._api.nodes(self.node).qemu(self.vmid).config.get(**options)
         self.lock = self._config.get("lock", "")
         return self._config
 

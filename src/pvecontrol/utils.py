@@ -279,14 +279,47 @@ def _get_task(proxmox, upid):
     return task
 
 
-def print_task(proxmox, upid, follow=False, wait=False):
+def _follow_log(task):
+    """Print the log of a running task as it goes, until it ends"""
+    print_taskstatus(task)
+    lastline = 0
+    print("log output, follow mode")
+    while task.running():
+        task.refresh()
+        # The log of a task whose status is gone is gone too
+        if task.unknown() or task.vanished():
+            break
+        log = task.log(limit=0, start=lastline)
+        logging.debug("Task Log: %s", log)
+        for line in log:
+            print(str(line["t"]))
+            if line["n"] > lastline:
+                lastline = line["n"]
+        time.sleep(1)
+
+
+def _wait_end(task):
+    """Wait for the end of a running task, printing a dot each second"""
+    print_taskstatus(task)
+    while task.running():
+        task.refresh()
+        print(".", end="")
+        sys.stdout.flush()
+        time.sleep(1)
+    print("")
+
+
+def print_task(proxmox, upid, follow=False, wait=False, exit_if_lost=True):
+    """Print a task, follow its log or wait for its end. A task whose node can't be reached makes it exit 1, unless
+    exit_if_lost is False: the task is then returned with the UNKNOWN status, for the caller to go on"""
     task = _get_task(proxmox, upid)
     # Vanished tasks don't have any more information available in the API, and the log is read from the node
     if task.vanished() or task.unknown() or not proxmox.is_node_online(task.node):
         print_taskstatus(task)
         if task.unknown() and (follow or wait):
             logging.error("Can't wait for task %s, node %s can't be reached", upid, task.node)
-            sys.exit(1)
+            if exit_if_lost:
+                sys.exit(1)
         return task
 
     log = task.log(limit=0)
@@ -294,37 +327,18 @@ def print_task(proxmox, upid, follow=False, wait=False):
 
     if task.running():
         if follow:
-            print_taskstatus(task)
-            lastline = 0
-            print("log output, follow mode")
-            while task.running():
-                task.refresh()
-                # The log of a task whose status is gone is gone too
-                if task.unknown() or task.vanished():
-                    break
-                # logging.debug("Task status: %s", status)
-                log = task.log(limit=0, start=lastline)
-                logging.debug("Task Log: %s", log)
-                for line in log:
-                    print(str(line["t"]))
-                    if line["n"] > lastline:
-                        lastline = line["n"]
-                time.sleep(1)
+            _follow_log(task)
         elif wait:
-            print_taskstatus(task)
-            while task.running():
-                task.refresh()
-                print(".", end="")
-                sys.stdout.flush()
-                time.sleep(1)
-            print("")
+            _wait_end(task)
     elif not wait:
         print(task.decode_log())
 
     print_taskstatus(task)
     if task.unknown():
         logging.error("Lost track of task %s, node %s can't be reached anymore", upid, task.node)
-        sys.exit(1)
+        if exit_if_lost:
+            sys.exit(1)
+        return task
     return _follow_ha_migration(proxmox, task, follow, wait)
 
 

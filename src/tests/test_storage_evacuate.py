@@ -200,10 +200,17 @@ class StorageEvacuateTestcase(PVEControlTestcase):
 
     @staticmethod
     def _fake_read_config(locks=None, changes=None):
-        """PVEVm.read_config() reading the lock of each VM from locks and the changes of its config from changes,
-        both by vmid"""
+        """PVEVm.read_config(): the first read of a VM makes the plan, from its config route. The next ones, before
+        each move, read the lock of each VM from locks and the changes of its config from changes, both by vmid"""
+        planned = set()
 
-        def read_config(vm):
+        def read_config(vm, current=False):
+            # The current config, the one move_disk sees, not the pending changes
+            assert current
+            if vm.vmid not in planned:
+                planned.add(vm.vmid)
+                vm.lock = vm.config.get("lock", vm.lock)
+                return vm.config
             # pylint: disable-next=protected-access
             vm._config = {**vm.config, **(changes or {}).get(vm.vmid, {})}
             vm.lock = (locks or {}).get(vm.vmid, "")
@@ -245,8 +252,9 @@ class StorageEvacuateTestcase(PVEControlTestcase):
                 evacuate, args, obj={"args": SimpleNamespace(cluster="test")}, input=f"{confirmation}\n"
             )
         self.logs = [record.getMessage() for record in logs.records]
-        # Every move is waited for: the next one may be a disk of the same VM
+        # Every move is waited for: the next one may be a disk of the same VM. A lost node doesn't stop the others
         assert all(call.kwargs["wait"] for call in print_task.call_args_list)
+        assert all(call.kwargs["exit_if_lost"] is False for call in print_task.call_args_list)
         calls = [(c.args[0].vmid, c.args[1], c.args[2], c.kwargs["delete"]) for c in move_disk.call_args_list]
         self.digests = {c.args[0].vmid: c.kwargs["digest"] for c in move_disk.call_args_list}
         self.formats = {c.args[0].vmid: c.kwargs["disk_format"] for c in move_disk.call_args_list}
@@ -507,27 +515,6 @@ class SharedStorageTestcase(StorageEvacuateTestcase):
         assert len(calls) == 2
         assert self._logged("Move failed for disk(s): 101/scsi0, 102/virtio0")
 
-    def test_node_goes_offline_during_a_move(self):
-        node = self.cluster.find_node("pve-devel-1")
-        # What the cluster status says, refresh() reads it
-        status = {"pve-devel-1": NodeStatus.ONLINE}
-
-        def node_goes_offline(*_args, **_kwargs):
-            status["pve-devel-1"] = NodeStatus.OFFLINE
-            return PVETask(None, UPID, summary={"endtime": 1, "status": "OK"})
-
-        def refresh():
-            node.status = status["pve-devel-1"]
-
-        result, calls = self._evacuate(
-            ["local-lvm", "--node", "pve-devel-1", "--include-cloudinit"], refresh=refresh, waited=node_goes_offline
-        )
-        assert result.exit_code == 1
-        assert [disk for _, disk, *_ in calls] == ["scsi0"]
-        # pve-devel-1 went offline during the move of scsi0: the next disks are left before their lock is read from it
-        assert self._logged("not fully evacuated, disk(s) of VM(s) on a node not online: 100/efidisk0, 100/ide2")
-        assert not self._logged("Move failed")
-
     def test_dry_run(self):
         result, calls = self._evacuate(["ceph", "--dry-run"])
         assert result.exit_code == 0
@@ -677,6 +664,25 @@ class SharedStorageChangesTestcase(StorageEvacuateTestcase):
         )
         assert self._logged("not fully evacuated, no target storage for disk(s): 102/virtio0")
 
+    def test_target_filled_during_confirmation(self):
+        # The cluster is read again once confirmed: another workload filled nfs while the question was asked
+        def refresh():
+            for storage in self.cluster.storages:
+                if storage.storage == "nfs":
+                    storage.disk = 990 * GIB
+
+        result, calls = self._evacuate(["ceph", "nfs"], refresh=refresh)
+        assert result.exit_code == 1
+        assert calls == []
+        assert self._logged("Target storage nfs has 10.0 GiB free now, not enough for disk scsi0 of VM 101")
+
+    def test_disk_grew_since_the_plan(self):
+        result, calls = self._evacuate(["ceph"], changes={102: {"virtio0": "ceph:vm-102-disk-0,size=40G"}})
+        assert result.exit_code == 1
+        assert [vmid for vmid, *_ in calls] == [101]
+        assert self._logged("Disk virtio0 of VM 102 (vm-102) grew to 40.0 GiB since the plan, skipping")
+        assert self._logged("not fully evacuated, disk(s) changed in their VM config since the plan: 102/virtio0")
+
     def test_disk_changed_since_the_plan(self):
         changes = {101: {"digest": "abc"}, 102: {"virtio0": "ceph:vm-102-disk-1,size=30G"}}
         result, calls = self._evacuate(["ceph"], changes=changes)
@@ -738,6 +744,61 @@ class SharedStorageChangesTestcase(StorageEvacuateTestcase):
         assert self._logged("Storage nfs is not in the storage configuration, its reserve is kept")
 
 
+class NodeLostTestcase(StorageEvacuateTestcase):
+    """A node goes offline once the plan is made"""
+
+    def test_node_goes_offline_on_a_refused_move(self):
+        # The move of scsi0 fails with HTTP 595: the node is read again, its other disk is not sent to it
+        node = self.cluster.find_node("pve-devel-1")
+        refreshes = []
+
+        def refresh():
+            refreshes.append(1)
+            # Online once confirmed, offline after the refused move
+            node.status = NodeStatus.ONLINE if len(refreshes) == 1 else NodeStatus.OFFLINE
+
+        result, calls = self._evacuate(
+            ["local-lvm", "--node", "pve-devel-1"], refresh=refresh, move_errors={100: "no route to host"}
+        )
+        assert result.exit_code == 1
+        assert [disk for _, disk, *_ in calls] == ["scsi0"]
+        assert self._logged("Node pve-devel-1 is not online anymore, skipping disk efidisk0 of VM 100")
+
+    def test_node_goes_offline_during_a_move(self):
+        node = self.cluster.find_node("pve-devel-1")
+        # What the cluster status says, refresh() reads it
+        status = {"pve-devel-1": NodeStatus.ONLINE}
+
+        def node_goes_offline(*_args, **_kwargs):
+            status["pve-devel-1"] = NodeStatus.OFFLINE
+            return PVETask(None, UPID, summary={"endtime": 1, "status": "OK"})
+
+        def refresh():
+            node.status = status["pve-devel-1"]
+
+        result, calls = self._evacuate(
+            ["local-lvm", "--node", "pve-devel-1", "--include-cloudinit"], refresh=refresh, waited=node_goes_offline
+        )
+        assert result.exit_code == 1
+        assert [disk for _, disk, *_ in calls] == ["scsi0"]
+        # pve-devel-1 went offline during the move of scsi0: the next disks are left before their lock is read from it
+        assert self._logged("not fully evacuated, disk(s) of VM(s) on a node not online: 100/efidisk0, 100/ide2")
+        assert not self._logged("Move failed")
+
+    def test_node_lost_during_a_move(self):
+        # pve-devel-1 can't be reached anymore while the disk of VM 101 moves: VM 102 on pve-devel-2 goes on
+        lost = PVETask(None, UPID, summary={"endtime": 1, "status": "OK"})
+        lost.runningstatus = TaskRunningStatus.UNKNOWN
+        tasks = iter([lost, PVETask(None, UPID, summary={"endtime": 1, "status": "OK"})])
+        result, calls = self._evacuate(["ceph"], waited=lambda *_args, **_kwargs: next(tasks))
+        assert result.exit_code == 1
+        assert [vmid for vmid, *_ in calls] == [101, 102]
+        assert self._logged(
+            "The result of the move of disk scsi0 of VM 101 is unknown, node pve-devel-1 can't be reached"
+        )
+        assert self._logged("Move failed for disk(s): 101/scsi0")
+
+
 class OfflineNodeTestcase(StorageEvacuateTestcase):
     """pve-devel-3 is offline, with VM 105 whose disk is on ceph"""
 
@@ -756,6 +817,36 @@ class OfflineNodeTestcase(StorageEvacuateTestcase):
         assert [vmid for vmid, *_ in calls] == [101, 102]
         assert self._logged("VM 105 () is on node pve-devel-3, which is not online")
         assert self._logged("disk(s) of VM(s) on a node not online: 105 (1 volume(s))")
+
+    def _hide_volumes_of_105(self, privileges):
+        """The content without the volume of VM 105, as Proxmox lists it to a user without VM.Config.Disk on it"""
+        for contents in self.storages_contents.values():
+            contents["ceph"] = list(SHARED_VOLUMES["ceph"])
+        self.permissions = {
+            "/": {"Datastore.AllocateSpace": 1, **privileges},
+            "/vms/101": {"VM.Config.Disk": 1},
+            "/vms/102": {"VM.Config.Disk": 1},
+        }
+
+    def test_volumes_hidden_on_offline_node(self):
+        # The content hides the volumes of VM 105: it may have disks there
+        self._hide_volumes_of_105({})
+        result, _ = self._evacuate(["ceph"])
+        assert result.exit_code == 1
+        assert self._logged("VM 105 () is on node pve-devel-3, which is not online, and its volumes on storage ceph")
+        assert self._logged("disk(s) of VM(s) on a node not online: 105 (volumes unknown)")
+
+    def test_volumes_hidden_on_offline_node_excluded(self):
+        self._hide_volumes_of_105({})
+        result, _ = self._evacuate(["ceph", "--exclude", "vmid", "^105$"])
+        assert result.exit_code == 0, result.output
+
+    def test_volumes_listed_on_offline_node(self):
+        # With Datastore.Allocate on the storage, the content lists every volume: VM 105 has none there
+        self._hide_volumes_of_105({"Datastore.Allocate": 1})
+        result, _ = self._evacuate(["ceph"])
+        assert result.exit_code == 0, result.output
+        assert not self._logged("not online")
 
     def test_excluded_vm_on_offline_node(self):
         result, _ = self._evacuate(["ceph", "--exclude", "vmid", "^105$"])
@@ -818,6 +909,10 @@ class VmDiskTestcase(PVEControlTestcase):
         assert disks["unused0"].size == 0
         assert disks["ide2"].cloudinit and not disks["scsi0"].cloudinit
         assert VmDisk("ide2", "local:9012/vm-9012-cloudinit.qcow2", 0).cloudinit
+        # The name of the volume tells, not the name of its storage
+        assert not VmDisk("scsi0", "vm-42-cloudinit:vm-101-disk-0", 0).cloudinit
+        vm._config = {"ide2": "vm-42-cloudinit:iso/debian.iso,media=cdrom"}  # pylint: disable=protected-access
+        assert not vm.disks
         assert not vm.has_snapshots
 
     @responses.activate
@@ -831,3 +926,15 @@ class VmDiskTestcase(PVEControlTestcase):
         assert parse_qs(responses.calls[1].request.body)["delete"] == ["0"]
         vm.move_disk("scsi0", "nfs", disk_format="qcow2")
         assert parse_qs(responses.calls[2].request.body)["format"] == ["qcow2"]
+
+    @responses.activate
+    def test_read_config(self):
+        url = "https://host:8006/api2/json/nodes/pve-devel-1/qemu/100/config"
+        responses.get(url, json={"data": {"scsi0": "ceph:vm-100-disk-0,size=10G", "lock": "backup"}})
+        vm = self.cluster.get_vm(100)
+        assert vm.read_config(current=True)["scsi0"] == "ceph:vm-100-disk-0,size=10G"
+        assert vm.lock == "backup"
+        # The current config, without the pending changes
+        assert "current=1" in responses.calls[0].request.url
+        vm.read_config()
+        assert "current" not in responses.calls[1].request.url
