@@ -299,7 +299,8 @@ def print_task(proxmox, upid, follow=False, wait=False):
             print("log output, follow mode")
             while task.running():
                 task.refresh()
-                if task.unknown():
+                # The log of a task whose status is gone is gone too
+                if task.unknown() or task.vanished():
                     break
                 # logging.debug("Task status: %s", status)
                 log = task.log(limit=0, start=lastline)
