@@ -132,7 +132,7 @@ def place(proxmox, vms, targets, left):
         if targets and not candidates:
             logging.info("VM %s (%s) is already on node %s, skipping", vm.vmid, vm.name, vm.node)
             continue
-        storages = _vm_storages(vm)
+        storages = _vm_storages(proxmox, vm)
         reachable = [dest for dest in candidates if not _missing_storages(proxmox, dest.node, storages)]
         if candidates and not reachable:
             logging.warning(
@@ -162,17 +162,33 @@ def place(proxmox, vms, targets, left):
     return plan
 
 
-def _vm_storages(vm, warn=True):
+def _vm_storages(proxmox, vm, warn=True):
     """The storages of the volumes of the VM config, None when the config can't be read: Proxmox then refuses the
-    migration itself if a storage is missing on the target. The source node of the VM must be online"""
+    migration itself if a storage is missing on the target. The source node of the VM must be online. The disks of a
+    kind pvecontrol doesn't know count too, with a warning"""
     try:
-        return vm.storages
+        storages = set(vm.storages)
+        unknown = vm.unknown_disks({storage.storage for storage in proxmox.storages})
     except proxmoxer.core.ResourceException as e:
         if warn:
             logging.warning(
                 "Cannot read the config of VM %s (%s), its storages are not checked: %s", vm.vmid, vm.name, e
             )
         return None
+    for key, volid in unknown:
+        storage = volid.split(":", 1)[0]
+        if warn:
+            logging.warning(
+                "Disk %s (%s) of VM %s (%s) is of a kind pvecontrol doesn't know, its storage %s is checked on the "
+                "targets too",
+                key,
+                volid,
+                vm.vmid,
+                vm.name,
+                storage,
+            )
+        storages.add(storage)
+    return sorted(storages)
 
 
 def _missing_storages(proxmox, nodename, storages):
@@ -217,7 +233,7 @@ def migrate_plan(proxmox, plan, left, dry_run, online, follow, wait):
             left["offline"].append(vm)
             continue
         # The cluster status read again may tell a storage went unavailable on the target since the plan was made
-        missing = _missing_storages(proxmox, dest.node, _vm_storages(vm, warn=False))
+        missing = _missing_storages(proxmox, dest.node, _vm_storages(proxmox, vm, warn=False))
         if missing:
             logging.warning(
                 "Storage(s) %s of VM %s (%s) not available on node %s anymore, skipping",

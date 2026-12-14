@@ -128,6 +128,17 @@ class EvacuateTestcase(EvacuateBaseTestcase):
         assert result.exit_code == 0
         assert calls == {100: ("pve-devel-3", True, False)}
 
+    def test_disk_of_unknown_kind(self):
+        # A disk under a key pvecontrol doesn't know, on the s3 storage, unknown on pve-devel-2: pve-devel-3 takes it
+        vm = self.cluster.get_vm(100)
+        vm._config = vm.config | {"nvme0": "s3:vm-100-disk-1,size=1G"}  # pylint: disable=protected-access
+        next(s for s in self.cluster.storages if s.node == "pve-devel-2" and s.storage == "s3").status = "unknown"
+        with self.assertLogs("root", level="WARNING") as log:
+            result, calls = self._evacuate(["pve-devel-1", "--online"])
+        assert result.exit_code == 0
+        assert calls == {100: ("pve-devel-3", True, False)}
+        assert any("Disk nvme0 (s3:vm-100-disk-1) of VM 100 (vm-100) is of a kind" in msg for msg in log.output)
+
     def test_positional_target_refused(self):
         result, calls = self._evacuate(["pve-devel-1", "pve-devel-3", "--online"])
         assert result.exit_code == 2

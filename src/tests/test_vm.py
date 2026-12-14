@@ -378,6 +378,22 @@ class PVEVmStoragesTestcase(PVEControlTestcase):
         with patch.object(type(vm), "config", self.CONFIG):
             assert vm.storages == ["ceph", "hibernate", "isos", "local", "local-lvm", "nfs"]
 
+    def test_unknown_disks(self):
+        # Disk volumes under keys DISK_KEY doesn't match, on a known storage
+        config = self.CONFIG | {
+            "nvme0": "ceph:vm-100-disk-4,size=1G",
+            "nvme1": "nfs:9000/base-9000-disk-0.qcow2/100/vm-100-disk-5.qcow2,size=1G",
+            "hookscript": "local:snippets/hook.pl",
+            "description": "ceph:vm-100-disk-9 was dropped",
+            "other": "unknown:vm-100-disk-6",
+        }
+        vm = self.cluster.get_vm(100)
+        with patch.object(type(vm), "config", config):
+            assert vm.unknown_disks({"ceph", "nfs", "local", "hibernate"}) == [
+                ("nvme0", "ceph:vm-100-disk-4"),
+                ("nvme1", "nfs:9000/base-9000-disk-0.qcow2/100/vm-100-disk-5.qcow2"),
+            ]
+
     def test_storage_available(self):
         assert self.cluster.is_storage_available("pve-devel-1", "s3")
         assert not self.cluster.is_storage_available("pve-devel-1", "local")
