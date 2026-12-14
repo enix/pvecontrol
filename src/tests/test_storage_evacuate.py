@@ -622,6 +622,21 @@ class DiskSelectionTestcase(StorageEvacuateTestcase):
         assert result.exit_code == 0
         assert "from ceph (raw, 20.0 GiB) to nfs (raw, 20.0 GiB)" in result.output
 
+    def test_disk_of_unknown_kind(self):
+        # A disk key pvecontrol doesn't know, as a new kind of Proxmox would be: told apart from a lost volume
+        # pylint: disable-next=protected-access
+        self.cluster.get_vm(101)._config = {**VM_CONFIGS[101], "nvme0": "ceph:vm-101-disk-1,size=1G"}
+        self.storages_contents["pve-devel-1"]["ceph"].append(volume("ceph", "vm-101-disk-1", 101, GIB))
+        result, calls = self._evacuate(["ceph"])
+        assert result.exit_code == 0, result.output
+        assert [call[:2] for call in calls] == [(101, "scsi0"), (102, "virtio0")]
+        assert self._logged(
+            "Volume ceph:vm-101-disk-1 is disk nvme0 of VM 101, of a kind pvecontrol doesn't know: it can't be moved"
+        )
+        assert not self._logged("Volume ceph:vm-101-disk-1 is not a disk of the current config")
+        # A volume no key of the config references is still reported as such
+        assert self._logged("Volume ceph:vm-103-state-snap1 is not a disk of the current config of VM 103")
+
     def test_tpm_state_of_running_vm(self):
         # pylint: disable=protected-access
         tpmstate = {"tpmstate0": "ceph:vm-{}-disk-1,size=4M,version=v2.0"}
