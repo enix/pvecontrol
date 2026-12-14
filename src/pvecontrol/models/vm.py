@@ -10,6 +10,7 @@ from pvecontrol.utils import as_row, format_row, match_filters
 COLUMNS = ["vmid", "name", "status", "ha_state", "lock", "node", "cpus", "maxmem", "maxdisk", "tags"]
 
 # The config keys of the volumes of a VM: disks, EFI vars, TPM state and the unused disks
+# A new kind of disk goes in actions.storage.DISK_KINDS too, the order storage evacuate moves them in
 DISK_KEY = re.compile(r"(ide|sata|scsi|virtio)\d+|efidisk0|tpmstate0|unused\d+")
 # A cloud-init drive Proxmox generates, as PVE::QemuServer::drive_is_cdrom() tells it from an ISO image
 # The name of the cloud-init drive Proxmox generates, a file on a directory storage

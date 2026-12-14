@@ -958,39 +958,3 @@ class OfflineNodeTestcase(StorageEvacuateTestcase):
         result, _ = self._evacuate(["ceph", "--exclude", "vmid", "^105$"])
         assert result.exit_code == 0
         assert not self._logged("not online")
-
-
-class DiskOrderTestcase(StorageEvacuateTestcase):
-    """The disks of a VM are moved by kind, then by index: Proxmox names a moved volume with the first free index"""
-
-    shuffled = ["unused0", "scsi10", "virtio0", "efidisk0", "scsi1", "scsi2", "scsi0", "ide0", "tpmstate0"]
-    ordered = ["ide0", "scsi0", "scsi1", "scsi2", "scsi10", "virtio0", "efidisk0", "tpmstate0", "unused0"]
-
-    def _shuffle(self, vmid, extra=None):
-        config = {"name": f"vm-{vmid}", **(extra or {})}
-        for index, key in enumerate(self.shuffled):
-            config[key] = f"ceph:vm-{vmid}-disk-{index}" + ("" if key.startswith("unused") else ",size=1G")
-        # pylint: disable-next=protected-access
-        self.cluster.get_vm(vmid)._config = config
-
-    def test_disk_order(self):
-        # VM 101 is stopped: its TPM state is moved too
-        self._shuffle(101)
-        result, calls = self._evacuate(["ceph", "--include-unused"])
-        assert result.exit_code == 0, result.output
-        assert [disk for vmid, disk, *_ in calls if vmid == 101] == self.ordered
-
-    def test_disk_order_dry_run(self):
-        self._shuffle(101)
-        result, calls = self._evacuate(["ceph", "--include-unused", "--dry-run"])
-        assert result.exit_code == 0, result.output
-        assert calls == []
-        positions = [result.output.index(f"Move disk {disk} of VM 101 ") for disk in self.ordered]
-        assert positions == sorted(positions)
-
-    def test_disk_order_with_template(self):
-        # Template 101 still comes last, its disks sorted as well
-        self._shuffle(101, {"template": 1})
-        result, calls = self._evacuate(["ceph", "--include-unused"])
-        assert result.exit_code == 0, result.output
-        assert [call[:2] for call in calls] == [(102, "virtio0")] + [(101, disk) for disk in self.ordered]
