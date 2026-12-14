@@ -353,6 +353,21 @@ class VmMigrateStorageTestcase(VmMigrateBaseTestcase):
         assert list(calls) == [100]
         assert self._logged("No target has the storage(s) of VM 102 (vm-102) available (['isos', 'local'])")
 
+    def test_disk_of_unknown_kind(self):
+        # A disk under a key pvecontrol doesn't know, as a new kind of Proxmox would be: its storage is checked too
+        self.cluster.get_vm(100)._config = DEFAULT_VM_CONFIG | {  # pylint: disable=protected-access
+            "nvme0": "isos:vm-100-disk-1,size=1G"
+        }
+        self._storage_status("pve-devel-3", "isos", "unknown")
+        result, calls = self._migrate(["100", "-t", "pve-devel-3", "--online"])
+        assert result.exit_code == 1
+        assert calls == {}
+        assert self._logged(
+            "Disk nvme0 (isos:vm-100-disk-1) of VM 100 (vm-100) is of a kind pvecontrol doesn't know, its storage isos "
+            "is checked on the targets too"
+        )
+        assert self._logged("No target has the storage(s) of VM 100 (vm-100) available (['isos', 'local'])")
+
     def test_storage_unavailable_since_the_plan(self):
         def storage_lost():
             self._storage_status("pve-devel-3", "local", "unknown")
