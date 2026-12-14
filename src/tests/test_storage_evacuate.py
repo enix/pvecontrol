@@ -357,16 +357,16 @@ class LocalStorageTestcase(StorageEvacuateTestcase):
 
 
 class FullTargetTestcase(StorageEvacuateTestcase):
-    # Keeping diskminimum (10 GiB) free, local-zfs has room for scsi0 (10 GiB) and efidisk0 (4 MiB), not for the
-    # cloud-init drive
+    # Keeping diskminimum (10 GiB) free, local-zfs has room for the cloud-init drive (4 MiB) and scsi0 (10 GiB),
+    # moved first, not for efidisk0 (4 MiB)
     local_zfs_disk = 100 * GIB - 10 * GIB - 10 * GIB - 6 * MIB
 
     def test_space_is_accounted(self):
         result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1", "--include-cloudinit"])
         assert result.exit_code == 1
-        assert [call[:2] for call in calls] == [(100, "scsi0"), (100, "efidisk0")]
-        assert self._logged("No target storage with 4.0 MiB free on node pve-devel-1 for disk ide2")
-        assert self._logged("Storage local-lvm not fully evacuated, no target storage for disk(s): 100/ide2")
+        assert [call[:2] for call in calls] == [(100, "ide2"), (100, "scsi0")]
+        assert self._logged("No target storage with 4.0 MiB free on node pve-devel-1 for disk efidisk0")
+        assert self._logged("Storage local-lvm not fully evacuated, no target storage for disk(s): 100/efidisk0")
 
     def test_diskminimum(self):
         # No reserve leaves room for everything
@@ -886,9 +886,9 @@ class NodeLostTestcase(StorageEvacuateTestcase):
             ["local-lvm", "--node", "pve-devel-1", "--include-cloudinit"], refresh=refresh, waited=node_goes_offline
         )
         assert result.exit_code == 1
-        assert [disk for _, disk, *_ in calls] == ["scsi0"]
-        # pve-devel-1 went offline during the move of scsi0: the next disks are left before their lock is read from it
-        assert self._logged("not fully evacuated, disk(s) of VM(s) on a node not online: 100/efidisk0, 100/ide2")
+        assert [disk for _, disk, *_ in calls] == ["ide2"]
+        # pve-devel-1 went offline during the move of ide2: the next disks are left before their lock is read from it
+        assert self._logged("not fully evacuated, disk(s) of VM(s) on a node not online: 100/scsi0, 100/efidisk0")
         assert not self._logged("Move failed")
 
     def test_node_lost_during_a_move(self):
@@ -958,3 +958,39 @@ class OfflineNodeTestcase(StorageEvacuateTestcase):
         result, _ = self._evacuate(["ceph", "--exclude", "vmid", "^105$"])
         assert result.exit_code == 0
         assert not self._logged("not online")
+
+
+class DiskOrderTestcase(StorageEvacuateTestcase):
+    """The disks of a VM are moved by kind, then by index: Proxmox names a moved volume with the first free index"""
+
+    shuffled = ["unused0", "scsi10", "virtio0", "efidisk0", "scsi1", "scsi2", "scsi0", "ide0", "tpmstate0"]
+    ordered = ["ide0", "scsi0", "scsi1", "scsi2", "scsi10", "virtio0", "efidisk0", "tpmstate0", "unused0"]
+
+    def _shuffle(self, vmid, extra=None):
+        config = {"name": f"vm-{vmid}", **(extra or {})}
+        for index, key in enumerate(self.shuffled):
+            config[key] = f"ceph:vm-{vmid}-disk-{index}" + ("" if key.startswith("unused") else ",size=1G")
+        # pylint: disable-next=protected-access
+        self.cluster.get_vm(vmid)._config = config
+
+    def test_disk_order(self):
+        # VM 101 is stopped: its TPM state is moved too
+        self._shuffle(101)
+        result, calls = self._evacuate(["ceph", "--include-unused"])
+        assert result.exit_code == 0, result.output
+        assert [disk for vmid, disk, *_ in calls if vmid == 101] == self.ordered
+
+    def test_disk_order_dry_run(self):
+        self._shuffle(101)
+        result, calls = self._evacuate(["ceph", "--include-unused", "--dry-run"])
+        assert result.exit_code == 0, result.output
+        assert calls == []
+        positions = [result.output.index(f"Move disk {disk} of VM 101 ") for disk in self.ordered]
+        assert positions == sorted(positions)
+
+    def test_disk_order_with_template(self):
+        # Template 101 still comes last, its disks sorted as well
+        self._shuffle(101, {"template": 1})
+        result, calls = self._evacuate(["ceph", "--include-unused"])
+        assert result.exit_code == 0, result.output
+        assert [call[:2] for call in calls] == [(102, "virtio0")] + [(101, disk) for disk in self.ordered]

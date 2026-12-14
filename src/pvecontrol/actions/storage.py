@@ -1,5 +1,6 @@
 import fnmatch
 import logging
+import re
 import sys
 from dataclasses import dataclass
 
@@ -338,7 +339,7 @@ def _select_disks(proxmox, name, sources, shared, nodes, kinds, keep_source, vm_
                     left["offline"].append(f"{vm.vmid} (volumes unknown)")
                 continue
             vm.read_config(current=True)
-            disks = [disk for disk in vm.disks if disk.storage == name]
+            disks = sorted((disk for disk in vm.disks if disk.storage == name), key=_disk_order)
             referenced.update(_volume_name(disk.volid) for disk in disks)
             moves += _select_vm_disks(vm, disks, volumes, kinds, keep_source, left)
         _log_unreferenced(source, volumes, referenced, nodes, proxmox)
@@ -346,6 +347,18 @@ def _select_disks(proxmox, name, sources, shared, nodes, kinds, keep_source, vm_
     # delete while a clone uses it. Their config tells, cluster/resources lags a few seconds behind a new template
     moves.sort(key=lambda move: bool(int(move.vm.config.get("template", 0))))
     return moves
+
+
+# The kinds of disks, in the order their disks are moved. Proxmox names a moved volume with the first free index of
+# the VM on the target: moved by kind then by index, scsi0 gets vm-ID-disk-0, scsi1 vm-ID-disk-1...
+DISK_KINDS = ("ide", "sata", "scsi", "virtio", "efidisk", "tpmstate", "unused")
+DISK_KEY_PARTS = re.compile(r"([a-z]+)(\d+)")
+
+
+def _disk_order(disk):
+    """The sort key of a disk of a VM: its kind, then its numeric index (scsi2 before scsi10)"""
+    kind, index = DISK_KEY_PARTS.fullmatch(disk.key).groups()
+    return DISK_KINDS.index(kind), int(index)
 
 
 def _select_vm_disks(vm, disks, volumes, kinds, keep_source, left):
