@@ -8,7 +8,8 @@ import proxmoxer.core
 
 from pvecontrol.models.node import NodeStatus
 from pvecontrol.models.vm import VmStatus, vm_selected
-from pvecontrol.utils import confirm, print_task
+from pvecontrol.batch import run_tasks
+from pvecontrol.utils import confirm
 
 
 def migrate_vms(proxmox, vms, targets, options, prefix, named=()):
@@ -18,7 +19,8 @@ def migrate_vms(proxmox, vms, targets, options, prefix, named=()):
     selected, left = select_vms(
         proxmox, vms, options.filters, options.excludes, options.no_skip_stopped, options.online, named
     )
-    plan = place(proxmox, selected, targets, left)
+    # Several migrations at once: a VM may start before the one that frees its room on a node ends
+    plan = place(proxmox, selected, targets, left, reuse_source=options.batch == 1)
 
     logging.debug(plan)
     if len(plan) == 0:
@@ -30,7 +32,7 @@ def migrate_vms(proxmox, vms, targets, options, prefix, named=()):
     if not confirm(options.force):
         sys.exit(1)
 
-    failed = migrate_plan(proxmox, plan, left, options.dry_run, options.online, options.follow, options.wait)
+    failed = migrate_plan(proxmox, plan, left, options)
     if failed:
         logging.error("Migration failed for VM(s): %s", vmids(failed))
     if log_vms_left(prefix, left) or failed:
@@ -119,10 +121,11 @@ def select_vms(proxmox, vms, filters, excludes, no_skip_stopped, online, named=(
     return selected, left
 
 
-def place(proxmox, vms, targets, left):
+def place(proxmox, vms, targets, left, reuse_source=True):
     """Greedy placement, in VM order, against the allocations of the nodes it updates. Returns the (vm, target) pairs.
     A VM goes to a target where every storage of its config is available and where it fits; the VMs without one are
-    added to left. A VM whose only target is its own node is not migrated, and is not left out"""
+    added to left. A VM whose only target is its own node is not migrated, and is not left out. With reuse_source, the
+    room a running VM leaves on its node is given to the next VMs, the migrations running one after the other"""
     memoryminimum = proxmox.config["node"]["memoryminimum"]
     cpufactor = proxmox.config["node"]["cpufactor"]
     plan = []
@@ -155,7 +158,7 @@ def place(proxmox, vms, targets, left):
             dest.allocatedcpu,
         )
         # The migrations run in plan order: the next VMs may use the room this one leaves on its node
-        source = proxmox.find_node(vm.node)
+        source = proxmox.find_node(vm.node) if reuse_source else None
         if source and vm.status == VmStatus.RUNNING:
             source.allocatedmem -= vm.maxmem
             source.allocatedcpu -= vm.cpus
@@ -218,12 +221,15 @@ def print_plan(plan):
         print(f"Migrating VM {vm.vmid} ({vm.name}) from {vm.node} to {dest.node}")
 
 
-def migrate_plan(proxmox, plan, left, dry_run, online, follow, wait):
-    """Migrate the VMs of the plan, return the failed ones: one failure doesn't stop the others. The VMs of a source
-    node that is not online anymore are left out. A dry run reads the lock and runs the Proxmox precheck"""
+def migrate_plan(proxmox, plan, left, options):
+    """Migrate the VMs of the plan, options.batch at once, waiting for each one, return the failed ones: one failure
+    doesn't stop the others. The VMs of a source node that is not online anymore are left out. A dry run reads the
+    lock and runs the Proxmox precheck"""
     failed = []
     offline = set()
-    for vm, dest in plan:
+
+    def start(item):
+        vm, dest = item
         # The cluster status is read again after each migration. Every API call proxied to a node that is not online
         # fails or hangs until the timeout
         if not proxmox.is_node_online(vm.node):
@@ -231,7 +237,7 @@ def migrate_plan(proxmox, plan, left, dry_run, online, follow, wait):
                 logging.error("Node %s is not online anymore, its VMs left are not migrated", vm.node)
                 offline.add(vm.node)
             left["offline"].append(vm)
-            continue
+            return None
         # The cluster status read again may tell a storage went unavailable on the target since the plan was made
         missing = _missing_storages(proxmox, dest.node, _vm_storages(proxmox, vm, warn=False))
         if missing:
@@ -243,32 +249,40 @@ def migrate_plan(proxmox, plan, left, dry_run, online, follow, wait):
                 dest.node,
             )
             left["storage"].append(vm)
-            continue
+            return None
         print(f"Migrate VM: {vm.vmid} / {vm.name} from {vm.node} to {dest.node}")
         try:
             # A backup job may have locked the VM since the plan was made, PVE would refuse it with a bare HTTP 500
             if vm.current_lock():
                 logging.warning("VM %s (%s) is now locked (%s), skipping", vm.vmid, vm.name, vm.lock)
                 left["locked"].append(vm)
-                continue
-            upid = vm.migrate(dest.node, online, dry_run=dry_run)
+                return None
+            upid = vm.migrate(dest.node, options.online, dry_run=options.dry_run)
         except proxmoxer.core.ResourceException as e:
             logging.error("Error migrating VM %s (%s): %s", vm.vmid, vm.name, e)
             failed.append(vm)
-            continue
-        if dry_run:
+            return None
+        if options.dry_run:
             print("Dry run, skipping migration")
-            continue
-        logging.debug("Migration UPID: %s", upid)
-        proxmox.refresh()
+            return None
+        return upid
+
+    def end(item, task):
         # A task lost, or a migration the HA manager didn't start, fails this VM only: the next ones go on
-        task = print_task(proxmox, upid, follow, wait, exit_if_lost=False)
-        if follow or wait:
-            # The source node may have gone offline during the migration: read its status again before calling it
-            proxmox.refresh()
-        # Without --follow or --wait the task is usually still running and its result is unknown
-        if task is None or task.failed() or ((follow or wait) and task.unknown()):
-            failed.append(vm)
+        if task is not None and task.vanished():
+            logging.error("The result of the migration of VM %s is unknown, task %s vanished", item[0].vmid, task.upid)
+        if task is None or task.failed() or task.unknown() or task.vanished():
+            failed.append(item[0])
+
+    run_tasks(
+        proxmox,
+        plan,
+        options.batch,
+        start,
+        end,
+        follow=options.follow,
+        describe=lambda item: f"VM {item[0].vmid} ({item[0].node} -> {item[1].node})",
+    )
     return failed
 
 

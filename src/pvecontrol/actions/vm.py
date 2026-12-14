@@ -9,7 +9,7 @@ import proxmoxer.core
 from pvecontrol.actions import migration
 from pvecontrol.utils import confirm, exit_if_task_failed, print_task
 from pvecontrol.cli import ResourceGroup, VmidRangeType, task_related_command, vm_selection_options
-from pvecontrol.cli import migration_related_command, node_target_option
+from pvecontrol.cli import check_batch_follow, migration_related_command, node_target_option
 from pvecontrol.models.vm import PVEVm, VmStatus, COLUMNS
 from pvecontrol.models.cluster import PVECluster
 
@@ -40,6 +40,7 @@ def migrate(ctx, vmids, target, **options):
     options = SimpleNamespace(**options)
     if not vmids and not options.filters:
         raise click.UsageError("Give the VMs to migrate: VMIDs, ranges of VMIDs or --filter")
+    check_batch_follow(options.batch, options.follow)
 
     proxmox = PVECluster.create_from_config(ctx.obj["args"].cluster)
     logging.debug("ARGS: %s", ctx.obj["args"])

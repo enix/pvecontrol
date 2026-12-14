@@ -237,7 +237,7 @@ class StorageEvacuateTestcase(PVEControlTestcase):
             responses.RequestsMock() as rsps,
             patch("pvecontrol.actions.storage.PVECluster.create_from_config", return_value=self.cluster),
             patch.object(self.cluster, "refresh", side_effect=refresh),
-            patch("pvecontrol.actions.storage.print_task", return_value=task, side_effect=waited) as print_task,
+            patch("pvecontrol.batch.print_task", return_value=task, side_effect=waited) as print_task,
             patch.object(PVEVm, "read_config", autospec=True, side_effect=self._fake_read_config(locks, changes)),
             patch.object(
                 PVEVm, "move_disk", autospec=True, side_effect=self._fake_move_disk(move_errors, kept)
