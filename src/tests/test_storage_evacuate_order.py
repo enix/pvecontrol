@@ -53,6 +53,17 @@ class DiskOrderTestcase(StorageEvacuateTestcase):
         kinds = re.findall(r"[a-z]+", DISK_KEY.pattern.replace(r"\d", ""))
         assert set(kinds) <= set(DISK_KINDS), kinds
 
+    def test_unknown_disk_kind_last(self):
+        # A kind DISK_KINDS lacks, as a new one of Proxmox would be: moved last, with a warning, no crash
+        keys = ["nvme10", "scsi1", "foo-bar", "virtio0", "nvme2", "scsi0"]
+        disks = [VmDisk(key, "ceph:vm-100-disk-0", 0) for key in keys]
+        with self.assertLogs(level="WARNING") as logs:
+            ordered = [disk.key for disk in sorted(disks, key=_disk_order)]
+        assert ordered == ["scsi0", "scsi1", "virtio0", "foo-bar", "nvme2", "nvme10"]
+        assert any(
+            "Disk nvme10 (ceph:vm-100-disk-0) is of a kind pvecontrol doesn't order" in line for line in logs.output
+        )
+
     def test_disk_order_with_template(self):
         # Template 101 still comes last, its disks sorted as well
         self._shuffle(101, {"template": 1})

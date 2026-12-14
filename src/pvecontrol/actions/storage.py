@@ -352,13 +352,20 @@ def _select_disks(proxmox, name, sources, shared, nodes, kinds, keep_source, vm_
 # The kinds of disks, in the order their disks are moved. Proxmox names a moved volume with the first free index of
 # the VM on the target: moved by kind then by index, scsi0 gets vm-ID-disk-0, scsi1 vm-ID-disk-1...
 DISK_KINDS = ("ide", "sata", "scsi", "virtio", "efidisk", "tpmstate", "unused")
-DISK_KEY_PARTS = re.compile(r"([a-z]+)(\d+)")
+DISK_KEY_PARTS = re.compile(r"([a-z]*)(\d*)")
 
 
 def _disk_order(disk):
-    """The sort key of a disk of a VM: its kind, then its numeric index (scsi2 before scsi10)"""
-    kind, index = DISK_KEY_PARTS.fullmatch(disk.key).groups()
-    return DISK_KINDS.index(kind), int(index)
+    """The sort key of a disk of a VM: its kind, then its numeric index (scsi2 before scsi10). A kind missing from
+    DISK_KINDS goes last, with a warning, rather than stopping the evacuation"""
+    match = DISK_KEY_PARTS.fullmatch(disk.key)
+    kind, index = match.groups() if match else (disk.key, "")
+    rank = DISK_KINDS.index(kind) if kind in DISK_KINDS else len(DISK_KINDS)
+    if rank == len(DISK_KINDS):
+        logging.warning(
+            "Disk %s (%s) is of a kind pvecontrol doesn't order, it is moved after the others", disk.key, disk.volid
+        )
+    return rank, kind, int(index or 0)
 
 
 def _select_vm_disks(vm, disks, volumes, kinds, keep_source, left):

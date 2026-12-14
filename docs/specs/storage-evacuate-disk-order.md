@@ -30,6 +30,9 @@ progress messages and the summary list the disks of a VM in the new order.
 
    When a VM mixes buses (`virtio0` and `scsi0`), which bus comes first doesn't matter (requested so): the fixed
    order above is taken to keep the output stable. Within one bus, the index order is kept.
+   Decided on 2026-12-14: a kind missing from this list (a disk key `models.vm.DISK_KEY` would match after a change
+   that forgot the order) doesn't stop the evacuation: its disks go after the others, by name then index, with the
+   warning `Disk KEY (VOLID) is of a kind pvecontrol doesn't order, it is moved after the others`.
 2. The rest of the order is unchanged: the VMs in vmid order, source entry after source entry for a local storage
    read on several `--node`, the templates last (a stable sort, which keeps the disk order inside each VM).
 3. The placement stays greedy, disk after disk, in that new order: the target a disk gets may differ from before,
@@ -63,6 +66,8 @@ progress messages and the summary list the disks of a VM in the new order.
 - Two VMs with shuffled disks: the VMs keep the vmid order, the disks of each one are sorted.
 - A VM and a template: the template still comes last, with its disks sorted the same way.
 - Every kind of disk `models.vm.DISK_KEY` matches has its place in `DISK_KINDS`.
+- A kind missing from `DISK_KINDS` (`nvme2`, `nvme10`, a key without index) is sorted last, by name then index, with
+  the warning, without raising.
 - Decided on 2026-12-14: the tests of the order live in `src/tests/test_storage_evacuate_order.py`,
   `test_storage_evacuate.py` reaching the 1000 lines pylint allows.
 - The existing `storage evacuate` tests still pass.
