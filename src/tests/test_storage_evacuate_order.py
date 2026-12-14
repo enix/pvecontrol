@@ -42,12 +42,14 @@ class DiskOrderTestcase(StorageEvacuateTestcase):
         # VM 102 runs: Proxmox refuses to move its TPM state
         expected = [(101, disk) for disk in self.ordered] + [(102, d) for d in self.ordered if d != "tpmstate0"]
         assert [call[:2] for call in calls] == expected
+        assert self._logged("VM 102 (vm-102) is running, stop it to move its TPM state (tpmstate0)")
 
     def test_every_disk_kind_is_ordered(self):
         # Each kind of disk PVEVm.disks returns has its place in the order
-        for key in ("ide0", "sata5", "scsi30", "virtio15", "efidisk0", "tpmstate0", "unused255"):
-            assert DISK_KEY.fullmatch(key)
-            _disk_order(VmDisk(key, "ceph:vm-100-disk-0", 0))
+        keys = ["ide0", "sata5", "scsi30", "virtio15", "efidisk0", "tpmstate0", "unused255"]
+        assert all(DISK_KEY.fullmatch(key) for key in keys)
+        disks = [VmDisk(key, "ceph:vm-100-disk-0", 0) for key in reversed(keys)]
+        assert [disk.key for disk in sorted(disks, key=_disk_order)] == keys
         kinds = re.findall(r"[a-z]+", DISK_KEY.pattern.replace(r"\d", ""))
         assert set(kinds) <= set(DISK_KINDS), kinds
 
