@@ -69,6 +69,32 @@ def task_related_command(func):
     return func
 
 
+def _deprecated_wait(_ctx, _param, value):
+    if value:
+        logging.warning("--wait is the default, the option is deprecated and will be removed")
+    return value
+
+
+def batch_option(tasks, help_text=""):
+    """The number of tasks run at once by the commands that start several, each one waited for"""
+    return click.option(
+        "-b",
+        "--batch",
+        type=click.IntRange(min=1),
+        default=1,
+        show_default=True,
+        metavar="N",
+        help=f"Number of {tasks} running at once, each one waited for: Proxmox has no queue, the {tasks} started "
+        f"at once all run in parallel{help_text}",
+    )
+
+
+def check_batch_follow(batch, follow):
+    """The logs of several tasks running at once would interleave"""
+    if follow and batch > 1:
+        raise click.UsageError("--follow can't be used with --batch above 1")
+
+
 def migration_related_command(func):
     func = click.option("--force", is_flag=True, help="Do not ask for confirmation before migrating")(func)
     func = click.option(
@@ -77,7 +103,15 @@ def migration_related_command(func):
         help="Dry run, run the Proxmox migration precheck of each VM but do not execute the migrations",
     )(func)
     func = click.option("--online", is_flag=True, default=False, help="Perform an online migration")(func)
-    func = task_related_command(func)
+    func = batch_option(
+        "migrations",
+        ". The HA manager runs at most max_workers (datacenter.cfg, 4 by default) tasks at once on a node: a migration "
+        "of a VM managed by HA that it doesn't start within 120 s fails",
+    )(func)
+    func = click.option(
+        "-w", "--wait", is_flag=True, hidden=True, expose_value=False, callback=_deprecated_wait, help="Deprecated"
+    )(func)
+    func = click.option("-f", "--follow", is_flag=True, help="Follow the log of each migration, with --batch 1")(func)
     return func
 
 

@@ -10,9 +10,10 @@ from click.testing import CliRunner
 
 from pvecontrol import pvecontrol
 from pvecontrol.models.node import NodeStatus
-from pvecontrol.models.task import PVETask
+from pvecontrol.models.task import PVETask, TaskRunningStatus
 from pvecontrol.models.vm import PVEVm
 from tests.fixtures.api import DEFAULT_VM_CONFIG, fake_storage_resource, fake_vm
+from tests.test_batch import FakeWatches, batched, interrupt
 from tests.test_node_evacuate import fake_migrate
 from tests.testcase import PVEMigrationTestcase, fake_current_lock
 
@@ -55,7 +56,7 @@ class VmMigrateBaseTestcase(PVEMigrationTestcase):
         with (
             patch("pvecontrol.actions.vm.PVECluster.create_from_config", return_value=self.cluster),
             patch.object(self.cluster, "refresh", side_effect=refresh),
-            patch("pvecontrol.actions.migration.print_task", return_value=task, side_effect=tasks) as print_task,
+            patch("pvecontrol.batch.print_task", return_value=task, side_effect=tasks) as print_task,
             patch.object(PVEVm, "current_lock", autospec=True, side_effect=fake_current_lock(locks)),
             patch.object(PVEVm, "migrate", autospec=True, side_effect=fake_migrate(migrate_errors)) as migrate,
             self.assertLogs(level="DEBUG") as logs,
@@ -272,7 +273,7 @@ class VmMigrateExecutionTestcase(VmMigrateBaseTestcase):
         assert self._logged("Migration failed for VM(s): 100")
 
     def test_failed_task_when_waited_for(self):
-        result, _ = self._migrate(["100", "-t", "pve-devel-3", "--online", "--wait"], task_exitstatus="aborted")
+        result, _ = self._migrate(["100", "-t", "pve-devel-3", "--online"], task_exitstatus="aborted")
         assert result.exit_code == 1
         assert self._logged("Migration failed for VM(s): 100")
 
@@ -280,7 +281,7 @@ class VmMigrateExecutionTestcase(VmMigrateBaseTestcase):
         # The node of VM 100 can't be reached anymore while its migration is waited for: VM 102 of another node goes on
         lost = PVETask(None, UPID, summary={}, node_online=False)
         done = PVETask(None, UPID, summary={"endtime": 1, "status": "OK"})
-        result, calls = self._migrate(["100", "102", "-t", "pve-devel-3", "--online", "--wait"], tasks=[lost, done])
+        result, calls = self._migrate(["100", "102", "-t", "pve-devel-3", "--online"], tasks=[lost, done])
         assert result.exit_code == 1
         assert list(calls) == [100, 102]
         assert all(call.kwargs["exit_if_lost"] is False for call in self.print_task.call_args_list)
@@ -289,16 +290,24 @@ class VmMigrateExecutionTestcase(VmMigrateBaseTestcase):
     def test_ha_migration_not_started_does_not_stop_the_others(self):
         # print_task() returns None when the HA manager didn't start the migration of VM 100
         done = PVETask(None, UPID, summary={"endtime": 1, "status": "OK"})
-        result, calls = self._migrate(["100", "102", "-t", "pve-devel-3", "--online", "--wait"], tasks=[None, done])
+        result, calls = self._migrate(["100", "102", "-t", "pve-devel-3", "--online"], tasks=[None, done])
         assert result.exit_code == 1
         assert list(calls) == [100, 102]
         assert self._logged("Migration failed for VM(s): 100")
 
-    def test_unknown_task_without_wait_is_not_a_failure(self):
-        # Without --wait or --follow, the result of a migration is not checked
+    def test_unknown_task_is_a_failure(self):
+        # Every migration is waited for: a task whose node can't be reached anymore has no known result
         lost = PVETask(None, UPID, summary={}, node_online=False)
         result, _ = self._migrate(["100", "-t", "pve-devel-3", "--online"], tasks=[lost])
-        assert result.exit_code == 0, result.output
+        assert result.exit_code == 1, result.output
+
+    def test_vanished_task_is_a_failure(self):
+        vanished = PVETask(None, UPID, summary={"endtime": 1, "status": "OK"})
+        vanished.runningstatus = TaskRunningStatus.VANISHED
+        result, _ = self._migrate(["100", "-t", "pve-devel-3", "--online"], tasks=[vanished])
+        assert result.exit_code == 1
+        assert self._logged(f"The result of the migration of VM 100 is unknown, task {UPID} vanished")
+        assert self._logged("Migration failed for VM(s): 100")
 
     def test_source_node_goes_offline(self):
         def node_goes_offline():
@@ -410,7 +419,7 @@ class VmMigrateApiTestcase(VmMigrateBaseTestcase):
         with (
             patch("pvecontrol.actions.vm.PVECluster.create_from_config", return_value=self.cluster),
             patch.object(self.cluster, "refresh"),
-            patch("pvecontrol.actions.migration.print_task", return_value=task) as mock_print_task,
+            patch("pvecontrol.batch.print_task", return_value=task) as mock_print_task,
         ):
             result = CliRunner().invoke(pvecontrol, ["-c", "name", "vm", "migrate", "100", "--force", *args])
         return result, mock_print_task
@@ -434,7 +443,7 @@ class VmMigrateApiTestcase(VmMigrateBaseTestcase):
         assert "target=pve-devel-2" in migration.body
         assert "online=1" in migration.body
         assert "with-local-disks" not in migration.body
-        mock_print_task.assert_called_once_with(self.cluster, UPID, False, False, exit_if_lost=False)
+        mock_print_task.assert_called_once_with(self.cluster, UPID, False, wait=True, exit_if_lost=False)
 
     @responses.activate
     def test_migrate_with_local_disks(self):
@@ -475,3 +484,78 @@ class VmMigrateApiTestcase(VmMigrateBaseTestcase):
     def test_migrate_locked_dry_run(self):
         # A dry run tells the real migration would be refused
         self._assert_locked(["--dry-run"])
+
+
+class VmMigrateBatchTestcase(VmMigrateBaseTestcase):
+    """Several migrations at once with --batch"""
+
+    def _batch(self, args, watches=None):
+        watches = watches or FakeWatches()
+        with batched(watches):
+            result, calls = self._migrate(args)
+        return result, calls, watches
+
+    def test_batch(self):
+        result, calls, watches = self._batch(["100", "101", "102", "-t", "pve-devel-3", "--online", "--batch", "2"])
+        assert result.exit_code == 0, result.output
+        assert list(calls) == [100, 101, 102]
+        assert watches.max_running() == 2
+        assert watches.events[:3] == [("start", 0), ("start", 1), ("end", 0)]
+        self.print_task.assert_not_called()
+
+    def test_failure_does_not_stop_the_others(self):
+        result, calls, _ = self._batch(
+            ["100", "101", "102", "-t", "pve-devel-3", "--online", "-b", "2"], FakeWatches(exitstatus={0: "aborted"})
+        )
+        assert result.exit_code == 1
+        assert list(calls) == [100, 101, 102]
+        assert self._logged("Migration failed for VM(s): 100")
+
+    def test_room_left_by_a_vm_not_reused(self):
+        # VM 102 could start before VM 100 has left pve-devel-1
+        self._room("pve-devel-1", 0)
+        self._room("pve-devel-2", 1)
+        result, calls, _ = self._batch(["100", "102", "-t", "pve-devel-[12]", "--online", "--batch", "2"])
+        assert result.exit_code == 1
+        assert calls == {100: ("pve-devel-2", True, False)}
+        assert self._logged("VM(s) not migrated, no target for VM(s): 102")
+
+    def test_dry_run(self):
+        result, calls, watches = self._batch(
+            ["100", "101", "-t", "pve-devel-3", "--online", "--batch", "3", "--dry-run"]
+        )
+        assert result.exit_code == 0, result.output
+        assert all(dry_run for *_, dry_run in calls.values())
+        assert result.stdout.count("Dry run, skipping migration") == 2
+        assert watches.events == []
+
+    def test_source_node_goes_offline(self):
+        def node_goes_offline():
+            self.cluster.find_node("pve-devel-1").status = NodeStatus.OFFLINE
+
+        # VM 100 and VM 102 run at once, VM 101 is checked once one of them ended
+        with batched(FakeWatches()):
+            result, calls = self._migrate(
+                ["100", "102", "101", "-t", "pve-devel-3", "--online", "--batch", "2"], refresh=node_goes_offline
+            )
+        assert result.exit_code == 1
+        assert list(calls) == [100, 102]
+        assert self._logged("VM(s) not migrated, the source node went offline before VM(s): 101")
+
+    def test_interrupted(self):
+        # Ctrl-C through the pvecontrol group, which exits 130 at once on SIGINT by itself
+        with batched(FakeWatches()), patch("pvecontrol.batch.time.sleep", side_effect=interrupt):
+            result, calls = self._migrate(["100", "101", "102", "-t", "pve-devel-3", "--online", "--batch", "2"])
+        assert result.exit_code == 130
+        assert list(calls) == [100, 101]
+        assert self._logged(
+            "Interrupted, these tasks still run in Proxmox (follow them with task get UPID --follow): "
+            "UPID:pve-devel-1:00001234:00005678:6AE38CD2:qmigrate:100:root@pam:, "
+            "UPID:pve-devel-1:00001234:00005678:6AE38CD2:qmigrate:101:root@pam:"
+        )
+
+    def test_wait_still_accepted(self):
+        result, calls = self._migrate(["100", "-t", "pve-devel-3", "--online", "--wait"])
+        assert result.exit_code == 0, result.output
+        assert list(calls) == [100]
+        assert self._logged("--wait is the default, the option is deprecated and will be removed")

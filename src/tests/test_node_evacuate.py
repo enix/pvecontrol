@@ -14,6 +14,7 @@ from pvecontrol.models.node import NodeStatus
 from pvecontrol.models.task import PVETask
 from pvecontrol.models.vm import PVEVm
 from tests.fixtures.api import fake_ha_manager_status, fake_vm
+from tests.test_batch import FakeWatches, batched
 from tests.testcase import PVEMigrationTestcase, fake_current_lock
 
 MAINTENANCE_URL = re.compile(r"https://host:8006/api2/json/nodes/[^/]+/maintenance")
@@ -26,7 +27,7 @@ def fake_migrate(errors=None):
     def migrate(vm, *_args, dry_run=False):
         if vm.vmid in (errors or {}):
             raise proxmoxer.core.ResourceException(500, "Internal Server Error", errors[vm.vmid])
-        return None if dry_run else "UPID"
+        return None if dry_run else f"UPID:{vm.node}:00001234:00005678:6AE38CD2:qmigrate:{vm.vmid}:root@pam:"
 
     return migrate
 
@@ -54,7 +55,6 @@ class EvacuateBaseTestcase(PVEMigrationTestcase):
         args,
         confirmation="yes",
         task_exitstatus="OK",
-        task_running=False,
         locks=None,
         migrate_errors=None,
         refresh=None,
@@ -62,12 +62,12 @@ class EvacuateBaseTestcase(PVEMigrationTestcase):
     ):
         """Run evacuate, locks are the locks read right before each migration, migrate_errors the API errors of the
         migrations, both by vmid, refresh what the cluster refresh after each migration does"""
-        # cluster/tasks lists a finished task with its exit status and endtime, a running one without both
-        task = PVETask(None, UPID, summary={} if task_running else {"endtime": 1, "status": task_exitstatus})
+        # cluster/tasks lists a finished task with its exit status and endtime
+        task = PVETask(None, UPID, summary={"endtime": 1, "status": task_exitstatus})
         with (
             patch("pvecontrol.actions.node.PVECluster.create_from_config", return_value=self.cluster),
             patch.object(self.cluster, "refresh", side_effect=refresh),
-            patch("pvecontrol.actions.migration.print_task", return_value=task, side_effect=waited),
+            patch("pvecontrol.batch.print_task", return_value=task, side_effect=waited),
             patch.object(PVEVm, "current_lock", autospec=True, side_effect=fake_current_lock(locks)),
             patch.object(PVEVm, "migrate", autospec=True, side_effect=fake_migrate(migrate_errors)) as migrate,
         ):
@@ -199,18 +199,14 @@ class EvacuateTestcase(EvacuateBaseTestcase):
 
     def test_failed_migration(self):
         with self.assertLogs("root", level="ERROR") as log:
-            result, _ = self._evacuate(["pve-devel-1", "--online", "--wait"], task_exitstatus="migration aborted")
+            result, _ = self._evacuate(["pve-devel-1", "--online"], task_exitstatus="migration aborted")
         assert result.exit_code == 1
         assert any("Migration failed for VM(s): 100" in msg for msg in log.output)
 
     def test_migration_with_warnings_is_not_a_failure(self):
-        result, calls = self._evacuate(["pve-devel-1", "--online", "--wait"], task_exitstatus="WARNINGS: 1")
+        result, calls = self._evacuate(["pve-devel-1", "--online"], task_exitstatus="WARNINGS: 1")
         assert result.exit_code == 0
         assert list(calls) == [100]
-
-    def test_running_task_is_not_a_failure(self):
-        result, _ = self._evacuate(["pve-devel-1", "--online"], task_exitstatus="", task_running=True)
-        assert result.exit_code == 0
 
 
 class EvacuateLockedVmTestcase(EvacuateBaseTestcase):
@@ -304,7 +300,7 @@ class EvacuateLockedVmTestcase(EvacuateBaseTestcase):
 
         with self.assertLogs("root", level="ERROR") as log:
             result, calls = self._evacuate(
-                ["pve-devel-1", "--online", "--wait", "--exclude", "vmid", "^106$"],
+                ["pve-devel-1", "--online", "--exclude", "vmid", "^106$"],
                 refresh=refresh,
                 waited=node_goes_offline,
             )
@@ -482,7 +478,7 @@ class EvacuateHaMaintenanceBaseTestcase(EvacuateBaseTestcase):
             patch("pvecontrol.actions.node.PVECluster.create_from_config", return_value=self.cluster),
             patch.object(self.cluster, "refresh", side_effect=self._drain if drain else None) as refresh,
             patch("pvecontrol.actions.node.wait_drained", side_effect=wait_drained) as wait,
-            patch("pvecontrol.actions.migration.print_task", return_value=task),
+            patch("pvecontrol.batch.print_task", return_value=task),
             patch.object(PVEVm, "current_lock", autospec=True, side_effect=fake_current_lock()),
             patch.object(PVEVm, "migrate", autospec=True, return_value="UPID") as migrate,
             self.assertLogs("root", level="DEBUG") as log,
@@ -671,3 +667,21 @@ class EvacuateNoCapacityTestcase(PVEMigrationTestcase):
         migrate.assert_not_called()
         assert any("No target found for VM 100" in msg for msg in log.output)
         assert any("no target for VM(s): 100" in msg for msg in log.output)
+
+
+class EvacuateBatchTestcase(EvacuateBaseTestcase):
+    """Several migrations at once with --batch"""
+
+    def test_batch(self):
+        watches = FakeWatches(exitstatus={1: "migration aborted"})
+        with batched(watches), self.assertLogs("root", level="ERROR") as log:
+            result, calls = self._evacuate(["pve-devel-1", "--online", "--no-skip-stopped", "--batch", "2"])
+        assert result.exit_code == 1
+        assert list(calls) == [100, 101]
+        assert watches.events == [("start", 0), ("start", 1), ("end", 0), ("end", 1)]
+        assert any("Migration failed for VM(s): 101" in msg for msg in log.output)
+
+    def test_follow_refused(self):
+        result, calls = self._evacuate(["pve-devel-1", "--online", "--batch", "2", "--follow"])
+        assert result.exit_code == 2
+        assert calls == {}

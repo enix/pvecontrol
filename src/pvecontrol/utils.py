@@ -229,18 +229,28 @@ HA_MIGRATION_SETTLE_TIMEOUT = 60
 
 def _ha_migration_upid(proxmox, upid):
     """Return the qmigrate task the HA manager runs for a hamigrate request, or None if it doesn't start one"""
-    request = Tasks.decode_upid(upid)
     deadline = time.monotonic() + HA_MIGRATION_START_TIMEOUT
     while time.monotonic() < deadline:
-        for task in proxmox.api.cluster.tasks.get():
-            if (
-                task["type"] == "qmigrate"
-                and task.get("id") == request["id"]
-                and task["starttime"] >= request["starttime"]
-            ):
-                return task["upid"]
+        ha_upid = find_ha_migration_upid(proxmox, upid)
+        if ha_upid:
+            return ha_upid
         time.sleep(2)
     return None
+
+
+def find_ha_migration_upid(proxmox, upid):
+    """The qmigrate task the HA manager started for the hamigrate request upid, None if it didn't start it yet"""
+    request = Tasks.decode_upid(upid)
+    for task in proxmox.api.cluster.tasks.get():
+        if task["type"] == "qmigrate" and task.get("id") == request["id"] and task["starttime"] >= request["starttime"]:
+            return task["upid"]
+    return None
+
+
+def ha_migrating(proxmox, sid):
+    """Tell whether the HA manager still reports the service sid in the migrate state"""
+    services = [entry for entry in proxmox.api.cluster.ha.status.current.get() if entry.get("sid") == sid]
+    return bool(services) and services[0].get("state") == "migrate"
 
 
 def _follow_ha_migration(proxmox, task, follow, wait, exit_if_lost):
@@ -266,8 +276,7 @@ def _wait_ha_settled(proxmox, sid):
     until then: a request to migrate it back would be dropped as 'already on target node'"""
     deadline = time.monotonic() + HA_MIGRATION_SETTLE_TIMEOUT
     while time.monotonic() < deadline:
-        services = [entry for entry in proxmox.api.cluster.ha.status.current.get() if entry.get("sid") == sid]
-        if not services or services[0].get("state") != "migrate":
+        if not ha_migrating(proxmox, sid):
             return
         time.sleep(2)
     logging.warning("The HA manager still reports %s as migrating", sid)

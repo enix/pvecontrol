@@ -16,7 +16,8 @@ from pvecontrol.actions.ha import (
 )
 from pvecontrol.models.node import NodeHaState, NodeStatus
 from pvecontrol.models.vm import COLUMNS as VM_COLUMNS
-from pvecontrol.cli import ResourceGroup, migration_related_command, node_target_option, vm_selection_options
+from pvecontrol.cli import ResourceGroup, check_batch_follow, migration_related_command, node_target_option
+from pvecontrol.cli import vm_selection_options
 from pvecontrol.models.node import COLUMNS
 from pvecontrol.models.cluster import PVECluster
 
@@ -58,6 +59,7 @@ def evacuate(ctx, node, target, ha_maintenance, timeout, **options):
     The VMs are placed on the targets with enough room for them, as vm migrate does.
     """
     options = SimpleNamespace(**options)
+    check_batch_follow(options.batch, options.follow)
     proxmox = PVECluster.create_from_config(ctx.obj["args"].cluster)
     srcnode = _source_node(proxmox, node)
     if not ha_maintenance:

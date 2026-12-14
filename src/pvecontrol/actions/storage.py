@@ -12,8 +12,9 @@ from pvecontrol.models.storage import PVEStorage, StorageShared, COLUMNS
 from pvecontrol.models.vm import VmStatus, vm_selected, COLUMNS as VM_COLUMNS
 from pvecontrol.models.volume import PVEVolume
 from pvecontrol.models.cluster import PVECluster
-from pvecontrol.cli import ResourceGroup, filter_option, target_option
-from pvecontrol.utils import confirm, print_task
+from pvecontrol.batch import run_tasks
+from pvecontrol.cli import ResourceGroup, batch_option, check_batch_follow, filter_option, target_option
+from pvecontrol.utils import confirm
 
 
 @click.group(
@@ -108,7 +109,8 @@ class DiskMove:
     is_flag=True,
     help="Don't keep the diskminimum reserve of the configuration free on the thin provisioned target storages",
 )
-@click.option("-f", "--follow", is_flag=True, help="Follow the log of each disk move")
+@batch_option("disk moves", ". Never 2 disks of the same VM, Proxmox locks it during a move")
+@click.option("-f", "--follow", is_flag=True, help="Follow the log of each disk move, with --batch 1")
 @click.pass_context
 # Each option is an argument, they are most of the locals
 # pylint: disable-next=too-many-locals
@@ -127,9 +129,11 @@ def evacuate(
     dry_run,
     force,
     thin_ignore_reserve,
+    batch,
     follow,
 ):
     """Evacuate a storage by moving the disks of its VMs, live, to one or multiple target storages"""
+    check_batch_follow(batch, follow)
     proxmox = PVECluster.create_from_config(ctx.obj["args"].cluster)
     sources, shared = _source_storages(proxmox, storage, nodes)
     left = {reason: [] for reason in _LEFT_REASONS}
@@ -174,7 +178,7 @@ def evacuate(
     if not confirm(force):
         sys.exit(1)
 
-    moved, failed = _move_plan(proxmox, plan, reserves, left, keep_source, disk_format, dry_run, follow)
+    moved, failed = _move_plan(proxmox, plan, reserves, left, (keep_source, disk_format), (dry_run, batch, follow))
     # Without --keep-source, a moved disk has no volume left on the source storage
     if moved and not keep_source:
         _check_sources_freed(proxmox, sources, moved, left)
@@ -344,8 +348,8 @@ def _select_disks(proxmox, name, sources, shared, nodes, kinds, keep_source, vm_
             moves += _select_vm_disks(vm, disks, volumes, kinds, keep_source, left)
         _log_unreferenced(source, volumes, referenced, nodes, proxmox)
     # The templates go last: the linked clones of a template moved before it free its base image, which Proxmox can't
-    # delete while a clone uses it. Their config tells, cluster/resources lags a few seconds behind a new template
-    moves.sort(key=lambda move: bool(int(move.vm.config.get("template", 0))))
+    # delete while a clone uses it
+    moves.sort(key=lambda move: _template(move.vm))
     return moves
 
 
@@ -653,16 +657,20 @@ def _place(moves, targets, reserves, shared, left):
     return plan
 
 
-def _target_has_room(proxmox, move, reserves):
+def _target_has_room(proxmox, move, reserves, running=(), warn=True):
     """Tell whether the target of a move still has room for its disk, from the storage usage read last.
 
     The plan is made once, the moves can take hours: the earlier moves, other storages on the same file system or
-    other workloads use the space meanwhile.
+    other workloads use the space meanwhile. The usage read during a move may not hold the space it will take yet:
+    the moves running to the same target count for their whole size. A thick storage may hold it already, which this
+    counts twice: _DiskMover.ready() makes a move wait for them instead of leaving it out.
     """
     storage = next(
         (s for s in proxmox.storages if (s.node, s.storage) == (move.target.node, move.target.storage)), None
     )
     if storage is None or storage.status != "available":
+        if not warn:
+            return False
         logging.warning(
             "Target storage %s is not available anymore on node %s, skipping disk %s of VM %s",
             move.target.storage,
@@ -671,11 +679,14 @@ def _target_has_room(proxmox, move, reserves):
             move.vm.vmid,
         )
         return False
-    if storage.free - reserves[storage.storage] < move.size:
+    busy = sum(other.size for other in running if _target_key(other.target) == _target_key(move.target))
+    if storage.free - busy - reserves[storage.storage] < move.size:
+        if not warn:
+            return False
         logging.warning(
             "Target storage %s has %s free now, not enough for disk %s of VM %s (%s) and its reserve, skipping",
             storage.storage,
-            naturalsize(storage.free, binary=True),
+            naturalsize(storage.free - busy, binary=True),
             move.disk.key,
             move.vm.vmid,
             naturalsize(move.size, binary=True),
@@ -730,46 +741,81 @@ def _start_move(move, keep_source, disk_format, left):
     )
 
 
-def _move_plan(proxmox, plan, reserves, left, keep_source, disk_format, dry_run, follow):
-    """Move the disks of the plan one after the other, waiting for each move, return the moved ones and the failed
-    ones: one failure doesn't stop the others"""
-    moved = []
-    failed = []
+def _move_plan(proxmox, plan, reserves, left, move_options, run_options):
+    """Move the disks of the plan, batch at once, waiting for each move, return the moved ones and the failed ones: one
+    failure doesn't stop the others. Never 2 disks of the same VM at once, the templates once every other disk moved.
+    move_options holds keep_source and disk_format, run_options dry_run, batch and follow"""
+    dry_run, batch, follow = run_options
+    mover = _DiskMover(proxmox, reserves, left, move_options, dry_run)
     if not dry_run:
         # The confirmation may have waited long: a node may have gone offline, another workload filled a target
         proxmox.refresh()
-    for move in plan:
+    # The templates go once every other disk moved: the linked clones moved before them free their base image
+    for moves in (
+        [move for move in plan if not _template(move.vm)],
+        [move for move in plan if _template(move.vm)],
+    ):
+        run_tasks(
+            proxmox,
+            moves,
+            batch,
+            mover.start,
+            mover.end,
+            follow=follow,
+            ready=mover.ready,
+            describe=lambda move: f"disk {move} ({move.disk.storage} -> {move.target.storage})",
+        )
+    return mover.moved, mover.failed
+
+
+class _DiskMover:
+    """The checks and the start of each move, and its result, for run_tasks()"""
+
+    def __init__(self, proxmox, reserves, left, move_options, dry_run):
+        self.proxmox = proxmox
+        self.reserves = reserves
+        self.left = left
+        self.keep_source, self.disk_format = move_options
+        self.dry_run = dry_run
+        self.moved = []
+        self.failed = []
+        self.running = []
+
+    def start(self, move):
+        """Check the move and start it, return its UPID, None when it is left"""
         vm = move.vm
         # The cluster status is read again after each move. Every API call proxied to a node that is not online
         # fails or hangs until the timeout
-        if not dry_run and not proxmox.is_node_online(vm.node):
+        if not self.dry_run and not self.proxmox.is_node_online(vm.node):
             logging.error("Node %s is not online anymore, skipping disk %s of VM %s", vm.node, move.disk.key, vm.vmid)
-            left["offline"].append(str(move))
-            continue
-        if not dry_run and not _target_has_room(proxmox, move, reserves):
-            left["unplaced"].append(move)
-            continue
+            self.left["offline"].append(str(move))
+            return None
+        if not self.dry_run and not _target_has_room(self.proxmox, move, self.reserves, self.running):
+            self.left["unplaced"].append(move)
+            return None
         print(f"Move disk {move.disk.key} of VM {vm.vmid} ({vm.name}) {move.describe()}")
-        if dry_run:
+        if self.dry_run:
             print("Dry run, skipping move")
-            continue
+            return None
         try:
-            upid = _start_move(move, keep_source, disk_format, left)
+            upid = _start_move(move, self.keep_source, self.disk_format, self.left)
         except proxmoxer.core.ResourceException as e:
             logging.error("Error moving disk %s of VM %s (%s): %s", move.disk.key, vm.vmid, vm.name, e)
-            failed.append(move)
+            self.failed.append(move)
             # The node may have gone offline (HTTP 595): its status is read again before its next disk
-            proxmox.refresh()
-            continue
-        if upid is None:
-            continue
-        logging.debug("Move UPID: %s", upid)
-        proxmox.refresh()
-        # The next move may be a disk of the same VM, which Proxmox locks during a move: wait for each one
-        task = print_task(proxmox, upid, follow, wait=True, exit_if_lost=False)
-        # The node of the next disk may have gone offline during the move: read its status again before calling it
-        proxmox.refresh()
-        if task.unknown():
+            self.proxmox.refresh()
+            return None
+        if upid:
+            self.running.append(move)
+        return upid
+
+    def end(self, move, task):
+        """Record the result of a move"""
+        self.running.remove(move)
+        vm = move.vm
+        if task is None:
+            self.failed.append(move)
+        elif task.unknown():
             # Its node can't be reached anymore: the disks of the other nodes go on
             logging.error(
                 "The result of the move of disk %s of VM %s is unknown, node %s can't be reached",
@@ -777,18 +823,34 @@ def _move_plan(proxmox, plan, reserves, left, keep_source, disk_format, dry_run,
                 vm.vmid,
                 vm.node,
             )
-            failed.append(move)
+            self.failed.append(move)
         elif task.vanished():
             # Its status is gone from the node: the VM may still be locked, the move may have failed
             logging.error(
-                "The result of the move of disk %s of VM %s is unknown, task %s vanished", move.disk.key, vm.vmid, upid
+                "The result of the move of disk %s of VM %s is unknown, task %s vanished",
+                move.disk.key,
+                vm.vmid,
+                task.upid,
             )
-            failed.append(move)
+            self.failed.append(move)
         elif task.failed():
-            failed.append(move)
+            self.failed.append(move)
         else:
-            moved.append(move)
-    return moved, failed
+            self.moved.append(move)
+
+    def ready(self, move, running):
+        """Proxmox locks a VM during the move of one of its disks. A move that doesn't fit while moves to its target
+        run waits for them: their volumes may be in the usage read already, the check counts them twice"""
+        if any(other.vm.vmid == move.vm.vmid for other in running):
+            return False
+        if not any(_target_key(other.target) == _target_key(move.target) for other in running):
+            return True
+        return _target_has_room(self.proxmox, move, self.reserves, running, warn=False)
+
+
+def _template(vm):
+    # Its config tells, cluster/resources lags a few seconds behind a new template
+    return bool(int(vm.config.get("template", 0)))
 
 
 def _disk_ids(moves):
