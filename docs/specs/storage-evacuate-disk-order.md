@@ -43,6 +43,10 @@ progress messages and the summary list the disks of a VM in the new order.
    - the disks of the VM go to the same target (the placement may split them when space is short);
    - with mixed buses, `virtio0` and `scsi0` can't both be `disk-0`: the bus that comes first in the order above
      takes the lowest indexes.
+   - the source and the target don't share their volume names: found on 2026-12-14 on enix-devel-1, an `lvmthin`
+     and an `lvm` storage on the same volume group share the LVM names. Proxmox allocates the target volume while
+     the source one still exists, then deletes the source: the moved disks take the names the previous moves freed
+     (`scsi0` got `disk-6`, `tpmstate0` `disk-0`).
 
    No check nor warning is added for these cases: the names don't matter to Proxmox.
 5. The cloud-init drive (`vm-{vmid}-cloudinit`) doesn't take a `disk-N` name: its place in the order changes nothing.
