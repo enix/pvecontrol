@@ -60,8 +60,11 @@ progress messages and the summary list the disks of a VM in the new order.
   `ide0`, `tpmstate0` (stopped VM, so the TPM state is moved), all on the source storage, with `--include-unused`: the
   `move_disk` calls come in the order `ide0`, `scsi0`, `scsi1`, `scsi2`, `scsi10`, `virtio0`, `efidisk0`,
   `tpmstate0`, `unused0`; the `--dry-run` output lists them in that order.
-- Two VMs and a template: the VMs keep the vmid order, the template still comes last, with its disks sorted the same
-  way.
+- Two VMs with shuffled disks: the VMs keep the vmid order, the disks of each one are sorted.
+- A VM and a template: the template still comes last, with its disks sorted the same way.
+- Every kind of disk `models.vm.DISK_KEY` matches has its place in `DISK_KINDS`.
+- Decided on 2026-12-14: the tests of the order live in `src/tests/test_storage_evacuate_order.py`,
+  `test_storage_evacuate.py` reaching the 1000 lines pylint allows.
 - The existing `storage evacuate` tests still pass.
 
 ### Live tests (enix-devel-1)
