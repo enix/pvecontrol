@@ -16,6 +16,10 @@ DISK_KEY = re.compile(r"(ide|sata|scsi|virtio)\d+|efidisk0|tpmstate0|unused\d+")
 # The name of the cloud-init drive Proxmox generates, a file on a directory storage
 # The name of a disk volume, without its storage nor its base image: vm-100-disk-0, base-9000-disk-0.qcow2...
 DISK_VOLUME_NAME = re.compile(r"(vm|base)-\d+-[\w.-]+")
+# The keys of the config that never hold a disk: free text, or a volume that is no disk
+NOT_DISK_KEYS = {"description", "args", "tags", "name", "meta", "hookscript", "cicustom", "vmstate"}
+# An option of a disk: key=value, without space (size=32G, ssd=1...)
+DISK_OPTION = re.compile(r"[\w-]+=\S*")
 CLOUDINIT_VOLUME = re.compile(r"vm-\d+-cloudinit(\.\w+)?")
 
 
@@ -141,15 +145,20 @@ class PVEVm(PVEVmData):
 
     def unknown_disks(self, storage_names):
         """The (key, volid) pairs of the current config that look like disks under a key DISK_KEY doesn't match, a
-        kind of disk newer than pvecontrol: a disk volume (vm-ID-... or base-ID-...) on one of storage_names. The state
-        of a suspended VM (vmstate) is no disk"""
+        kind of disk newer than pvecontrol: a disk volume (vm-ID-... or base-ID-...) on one of storage_names, followed
+        by key=value options only. The free text keys (description...) and the state of a suspended VM (vmstate) are
+        no disk"""
         disks = []
         for key, value in self.config.items():
-            if DISK_KEY.fullmatch(key) or key == "vmstate":
+            if DISK_KEY.fullmatch(key) or key in NOT_DISK_KEYS:
                 continue
-            volid = str(value).split(",", 1)[0]
+            volid, *options = str(value).split(",")
             storage, _, name = volid.partition(":")
-            if storage in storage_names and DISK_VOLUME_NAME.fullmatch(name.rsplit("/", 1)[-1]):
+            if (
+                storage in storage_names
+                and DISK_VOLUME_NAME.fullmatch(name.rsplit("/", 1)[-1])
+                and all(DISK_OPTION.fullmatch(option) for option in options)
+            ):
                 disks.append((key, volid))
         return disks
 

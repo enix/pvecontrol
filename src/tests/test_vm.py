@@ -385,9 +385,15 @@ class PVEVmStoragesTestcase(PVEControlTestcase):
             "nvme1": "nfs:9000/base-9000-disk-0.qcow2/100/vm-100-disk-5.qcow2,size=1G",
             "hookscript": "local:snippets/hook.pl",
             "description": "ceph:vm-100-disk-9 was dropped",
+            # Free text cut at its first comma looks like a disk: never read
+            "args": "ceph:vm-100-disk-8,size=1G",
+            # Under a key no list knows: an option that is no key=value tells it is no disk
+            "comment": "ceph:vm-100-disk-7, removed",
             "other": "unknown:vm-100-disk-6",
         }
         vm = self.cluster.get_vm(100)
+        with patch.object(type(vm), "config", config | {"description": "ceph:vm-100-disk-9, removed"}):
+            assert vm.unknown_disks({"ceph"}) == [("nvme0", "ceph:vm-100-disk-4")]
         with patch.object(type(vm), "config", config):
             assert vm.unknown_disks({"ceph", "nfs", "local", "hibernate"}) == [
                 ("nvme0", "ceph:vm-100-disk-4"),
