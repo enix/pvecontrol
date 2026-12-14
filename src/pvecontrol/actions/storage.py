@@ -9,7 +9,7 @@ import proxmoxer.core
 from humanize import naturalsize
 
 from pvecontrol.models.storage import PVEStorage, StorageShared, COLUMNS
-from pvecontrol.models.vm import VmStatus, vm_selected, COLUMNS as VM_COLUMNS
+from pvecontrol.models.vm import DISK_KEY, VmStatus, vm_selected, COLUMNS as VM_COLUMNS
 from pvecontrol.models.volume import PVEVolume
 from pvecontrol.models.cluster import PVECluster
 from pvecontrol.cli import ResourceGroup, filter_option, target_option
@@ -427,12 +427,32 @@ def _log_unreferenced(source, volumes, referenced, nodes, proxmox):
         elif nodes and vm.node not in nodes:
             # The disks of the VMs out of --node are out of scope
             continue
+        elif key := _unknown_disk_key(vm, source.storage, volname):
+            # A kind of disk PVEVm.disks doesn't know, a new one of Proxmox for instance
+            logging.warning(
+                "Volume %s is disk %s of VM %s, of a kind pvecontrol doesn't know: it can't be moved",
+                volume.volid,
+                key,
+                vm.vmid,
+            )
         else:
             # A volume of a snapshot or of a suspended VM state, or one the VM config lost
             logging.warning(
                 "Volume %s is not a disk of the current config of VM %s, it can't be moved", volume.volid, vm.vmid
             )
     logging.debug("Volumes of storage %s read on node %s: %s", source.storage, source.node, list(volumes))
+
+
+def _unknown_disk_key(vm, storage, volname):
+    """The key of the current config of a VM that references the volume when it is no disk key pvecontrol knows, else
+    None. The state of a suspended VM (vmstate) is no disk"""
+    for key, value in vm.config.items():
+        if DISK_KEY.fullmatch(key) or key == "vmstate":
+            continue
+        volid = str(value).split(",", 1)[0]
+        if volid.split(":", 1)[0] == storage and ":" in volid and _volume_name(volid) == volname:
+            return key
+    return None
 
 
 def _matching(storages, name, patterns):
