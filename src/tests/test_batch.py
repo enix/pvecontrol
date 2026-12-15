@@ -160,6 +160,7 @@ class RunTasksTestcase(unittest.TestCase):
 
     def test_interrupted_one_by_one(self):
         with (
+            contextlib.redirect_stdout(io.StringIO()) as output,
             patch("pvecontrol.batch.print_task", side_effect=interrupt),
             self.assertLogs(level="ERROR") as logs,
             self.assertRaises(SystemExit) as exit_info,
@@ -169,6 +170,8 @@ class RunTasksTestcase(unittest.TestCase):
         assert f"still run in Proxmox (follow them with task get UPID --follow): {task_upid('a')}" in (
             "\n".join(logs.output)
         )
+        # The message doesn't follow the dots of the wait on the same line
+        assert output.getvalue() == "\n"
 
     def test_interrupted_while_starting(self):
         # The API call that starts the task is not cut: its UPID comes back and is listed, no other task starts
