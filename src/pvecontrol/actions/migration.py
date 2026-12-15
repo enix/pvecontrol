@@ -51,6 +51,7 @@ LEFT_REASONS = {
     "locked": "locked VM(s)",
     "need_online": "running VM(s) need --online",
     "offline": "the source node went offline before VM(s)",
+    "gone": "VM(s) not in the cluster anymore",
 }
 
 
@@ -227,11 +228,15 @@ def migrate_plan(proxmox, plan, left, options):
     lock and runs the Proxmox precheck"""
     failed = []
     offline = set()
+    # The confirmation may have waited long: a VM may have moved, a node gone offline, as storage evacuate does
+    proxmox.refresh()
 
     def start(item):
-        vm, dest = item
-        # The cluster status is read again after each migration. Every API call proxied to a node that is not online
-        # fails or hangs until the timeout
+        planned, dest = item
+        vm = _current_vm(proxmox, planned, dest, left)
+        if vm is None:
+            return None
+        # Every API call proxied to a node that is not online fails or hangs until the timeout
         if not proxmox.is_node_online(vm.node):
             if vm.node not in offline:
                 logging.error("Node %s is not online anymore, its VMs left are not migrated", vm.node)
@@ -285,6 +290,29 @@ def migrate_plan(proxmox, plan, left, options):
         describe=lambda item: f"VM {item[0].vmid} ({item[0].node} -> {item[1].node})",
     )
     return failed
+
+
+def _current_vm(proxmox, planned, dest, left):
+    """The VM of the plan as the cluster read after the previous migration tells it, None when there is nothing to
+    migrate: the HA manager, or someone else, may have moved it meanwhile, or deleted it"""
+    vm = proxmox.get_vm(planned.vmid)
+    if vm is None:
+        logging.warning("VM %s (%s) is not in the cluster anymore, skipping", planned.vmid, planned.name)
+        left["gone"].append(planned)
+        return None
+    if vm.node == dest.node:
+        logging.info("VM %s (%s) is already on node %s, skipping", vm.vmid, vm.name, vm.node)
+        return None
+    if vm.node != planned.node:
+        logging.warning(
+            "VM %s (%s) moved from %s to %s since the plan was made, it is migrated from %s",
+            vm.vmid,
+            vm.name,
+            planned.node,
+            vm.node,
+            vm.node,
+        )
+    return vm
 
 
 def vmids(vms):
