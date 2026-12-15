@@ -47,7 +47,8 @@ ships as a `feat` (minor version).
 ### Output
 
 - With `--batch 1` (the default), the output is the one of today's `--wait` / `--follow`: the start message, the
-  task status, the dots of the wait (or the log), the final status.
+  task status, the dots of the wait (or the log), the final status. Decided on 2026-12-15: a dot every 2 s, the poll
+  interval, instead of every second.
 - With `--batch` above 1, no dots nor log: each task prints its start message when it starts (unchanged:
   `Migrate VM: 101 / web-1 from pve-1 to pve-2`, `Move disk scsi0 of VM 101 ...`) and its status table when it ends,
   in the order they end. While tasks run, a line on stderr every 30 s lists the ones running
@@ -69,12 +70,18 @@ ships as a `feat` (minor version).
    frees its slot for the next one at once.
 3. While tasks run, their status is polled every 2 s (one `status` call per running task, on its node). When a task
    ends, the cluster is read again (`refresh()`, as after each task today), then the next tasks start.
+   Decided on 2026-12-15: `--batch 1` and above go through the same code (the `--batch 1` output above is printed
+   by the same poll), the waits of `print_task()` are not used anymore by these 3 commands.
 4. A failure (refused by Proxmox, task failed, lost because its node went offline, vanished) fails that task only:
    the others go on, as today. A vanished migration task counted as a success before: it now fails the VM, as it
    already failed the disk in `storage evacuate`. A task lost frees its slot, though it may still run in Proxmox (a
    node that stopped answering): N may then be exceeded, as 1 could be before.
    An error of the API while a running task is polled (reading `cluster/tasks` or the HA status, for instance) is
    logged as a warning and the task is polled again, the HA timeouts still apply.
+   Decided on 2026-12-15, found in review: this holds for every `--batch`, and for the status and the log of the
+   task too, which a timeout or an HTTP error made lost or vanished at once before. On an error reading the task
+   from its node, the cluster is read again: a node not online anymore loses the task at once (no call to it); a node
+   still online is asked again on the next poll, and the task is lost once its node didn't answer for 120 s.
 5. Ctrl-C stops starting tasks. The ones running go on in Proxmox: pvecontrol doesn't stop them, logs
    `Interrupted, these tasks still run in Proxmox: UPID...` (follow them with `task get UPID --follow`) and exits 130.
    Without a running task, it exits 130 as any other command.
@@ -83,6 +90,9 @@ ships as a `feat` (minor version).
    being started (between the API call and its UPID), it stops right after, the task listed with the others. A
    second Ctrl-C exits 130 at once, for an API call that hangs. For a VM managed by HA, the UPID listed is the one of
    the `qmigrate` task of the HA manager once it started, the `hamigrate` request before.
+   Decided on 2026-12-15, found in review: the handler only records the first Ctrl-C, checked before each start and
+   after each poll (within 2 s): raised anywhere, it could land in a `logging` call, which swallows it. A task whose
+   wait is over (an HA migration waiting for the HA manager to record its end) is not listed.
 
 ### `node evacuate` and `vm migrate`
 
@@ -103,7 +113,9 @@ ships as a `feat` (minor version).
 
 9. **Never two moves of the same VM at once**: Proxmox locks a VM during a move. A move whose VM has a move running
    waits, and the next move of the plan for another VM takes the slot: the plan order is kept within each VM (the
-   disk order of `docs/specs/storage-evacuate-disk-order.md`), not across VMs.
+   disk order of `docs/specs/storage-evacuate-disk-order.md`), not across VMs. Decided on 2026-12-15, found in
+   review: a move waiting (for room, see 11) holds the next moves of its VM too, which would take its name on the
+   target.
 10. **Templates last**: the moves of the templates start once every other move has ended, since a linked clone moved
    after its base image would keep a reference to the old base image.
 11. **Room on the targets**: the room check before each move (`_target_has_room()`) also counts the full size of the

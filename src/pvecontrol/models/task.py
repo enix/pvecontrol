@@ -101,12 +101,16 @@ class PVETask(PVETaskData):
         """
         return not self.running() and not self.vanished() and not self.unknown() and not exitstatus_ok(self.exitstatus)
 
-    def refresh(self):
+    def refresh(self, raise_errors=False):
+        """Read the status of the task from its node. An error makes it unknown (node unreachable) or vanished, unless
+        raise_errors: it is then raised, the status left as it was, for the caller to try again"""
         try:
             status = self._api.nodes(self.node).tasks(self.upid).status.get()
         # Some task information can be vanished over time (tasks status files removed from the node filesystem)
         # In this case API return an error and we consider this tasks vanished and don't get more informations
         except NODE_ERRORS as e:
+            if raise_errors:
+                raise
             # The node can't be reached, the task may still be running there
             if node_unreachable(e):
                 self.runningstatus = TaskRunningStatus.UNKNOWN

@@ -1,4 +1,4 @@
-from tests.test_batch import FakeWatches, batched
+from tests.fixtures.batch import FakeWatches
 from tests.test_storage_evacuate import GIB, VM_CONFIGS, StorageEvacuateTestcase
 
 
@@ -7,8 +7,7 @@ class StorageEvacuateBatchTestcase(StorageEvacuateTestcase):
 
     def test_batch(self):
         watches = FakeWatches()
-        with batched(watches):
-            result, calls = self._evacuate(["ceph", "--batch", "2"])
+        result, calls = self._evacuate(["ceph", "--batch", "2"], watches=watches)
         assert result.exit_code == 0, result.output
         assert calls == [(101, "scsi0", "nfs", True), (102, "virtio0", "nfs", True)]
         assert watches.events == [("start", 0), ("start", 1), ("end", 0), ("end", 1)]
@@ -18,8 +17,7 @@ class StorageEvacuateBatchTestcase(StorageEvacuateTestcase):
         # pylint: disable-next=protected-access
         self.cluster.get_vm(101)._config = {**VM_CONFIGS[101], "template": 1}
         watches = FakeWatches()
-        with batched(watches):
-            result, calls = self._evacuate(["ceph", "--batch", "2"])
+        result, calls = self._evacuate(["ceph", "--batch", "2"], watches=watches)
         assert result.exit_code == 0, result.output
         assert [vmid for vmid, *_ in calls] == [102, 101]
         assert watches.events == [("start", 0), ("end", 0), ("start", 1), ("end", 1)]
@@ -27,8 +25,7 @@ class StorageEvacuateBatchTestcase(StorageEvacuateTestcase):
     def test_disks_of_a_vm_one_after_the_other(self):
         # Proxmox locks a VM during the move of one of its disks
         watches = FakeWatches(exitstatus={0: "failed"})
-        with batched(watches):
-            result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1", "--batch", "2"])
+        result, calls = self._evacuate(["local-lvm", "--node", "pve-devel-1", "--batch", "2"], watches=watches)
         assert result.exit_code == 1
         assert [call[:2] for call in calls] == [(100, "scsi0"), (100, "efidisk0")]
         assert watches.events == [("start", 0), ("end", 0), ("start", 1), ("end", 1)]
@@ -61,8 +58,7 @@ class ThickTargetBatchTestcase(StorageEvacuateTestcase):
     def test_move_waits_for_the_running_moves_to_its_target(self):
         # The move of VM 102 doesn't fit with the one of VM 101 counted twice: it waits for it, then fits
         watches = FakeWatches()
-        with batched(watches):
-            result, calls = self._evacuate(["ceph", "-t", "nfs", "--batch", "2"])
+        result, calls = self._evacuate(["ceph", "-t", "nfs", "--batch", "2"], watches=watches)
         assert result.exit_code == 0, result.output
         assert [vmid for vmid, *_ in calls] == [101, 102]
         assert watches.events == [("start", 0), ("end", 0), ("start", 1), ("end", 1)]
@@ -80,8 +76,7 @@ class ThickTargetBatchTestcase(StorageEvacuateTestcase):
                     entry.disk = entry.maxdisk
 
         watches = FakeWatches()
-        with batched(watches):
-            result, calls = self._evacuate(["ceph", "-t", "nfs", "--batch", "2"], refresh=full)
+        result, calls = self._evacuate(["ceph", "-t", "nfs", "--batch", "2"], refresh=full, watches=watches)
         assert result.exit_code == 1
         assert [vmid for vmid, *_ in calls] == [101]
         assert self._logged("Target storage nfs has 0 Bytes free now, not enough for disk virtio0 of VM 102")

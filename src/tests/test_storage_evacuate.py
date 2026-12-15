@@ -14,6 +14,7 @@ from pvecontrol.models.node import NodeStatus
 from pvecontrol.models.task import PVETask, TaskRunningStatus
 from pvecontrol.models.vm import PVEVm
 from tests.fixtures.api import fake_node, fake_offline_vm, fake_storage_resource, fake_vm
+from tests.fixtures.batch import FakeWatches, batched
 from tests.testcase import PVEControlTestcase
 
 GIB = 1024**3
@@ -230,14 +231,18 @@ class StorageEvacuateTestcase(PVEControlTestcase):
         waited=None,
         kept=(),
         changes=None,
+        watches=None,
     ):
-        """Run storage evacuate, return the result and the move_disk calls as (vmid, disk, storage, delete)"""
+        """Run storage evacuate, return the result and the move_disk calls as (vmid, disk, storage, delete). waited is
+        what the wait for each move does and returns (a finished task with task_exitstatus by default), watches the
+        fake TaskWatch"""
         task = PVETask(None, UPID, summary={"endtime": 1, "status": task_exitstatus})
+        watches = watches or FakeWatches(results=waited or (lambda: task))
         with (
             responses.RequestsMock() as rsps,
             patch("pvecontrol.actions.storage.PVECluster.create_from_config", return_value=self.cluster),
             patch.object(self.cluster, "refresh", side_effect=refresh),
-            patch("pvecontrol.batch.print_task", return_value=task, side_effect=waited) as print_task,
+            batched(watches),
             patch.object(PVEVm, "read_config", autospec=True, side_effect=self._fake_read_config(locks, changes)),
             patch.object(
                 PVEVm, "move_disk", autospec=True, side_effect=self._fake_move_disk(move_errors, kept)
@@ -252,9 +257,8 @@ class StorageEvacuateTestcase(PVEControlTestcase):
             )
         self.logs = [record.getMessage() for record in logs.records]
         self.warnings = [record.getMessage() for record in logs.records if record.levelno >= logging.WARNING]
-        # Every move is waited for: the next one may be a disk of the same VM. A lost node doesn't stop the others
-        assert all(call.kwargs["wait"] for call in print_task.call_args_list)
-        assert all(call.kwargs["exit_if_lost"] is False for call in print_task.call_args_list)
+        # Every move is waited for: the next one may be a disk of the same VM
+        assert watches.max_running() <= 1 or "--batch" in args or "-b" in args
         calls = [(c.args[0].vmid, c.args[1], c.args[2], c.kwargs["delete"]) for c in move_disk.call_args_list]
         self.digests = {c.args[0].vmid: c.kwargs["digest"] for c in move_disk.call_args_list}
         self.formats = {c.args[0].vmid: c.kwargs["disk_format"] for c in move_disk.call_args_list}

@@ -838,10 +838,11 @@ class _DiskMover:
         else:
             self.moved.append(move)
 
-    def ready(self, move, running):
-        """Proxmox locks a VM during the move of one of its disks. A move that doesn't fit while moves to its target
-        run waits for them: their volumes may be in the usage read already, the check counts them twice"""
-        if any(other.vm.vmid == move.vm.vmid for other in running):
+    def ready(self, move, running, waiting):
+        """Proxmox locks a VM during the move of one of its disks, and a disk moved before the ones waiting before it
+        would take their name on the target. A move that doesn't fit while moves to its target run waits for them:
+        their volumes may be in the usage read already, the check counts them twice"""
+        if any(other.vm.vmid == move.vm.vmid for other in [*running, *waiting]):
             return False
         if not any(_target_key(other.target) == _target_key(move.target) for other in running):
             return True

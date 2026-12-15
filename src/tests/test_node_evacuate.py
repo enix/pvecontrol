@@ -14,7 +14,7 @@ from pvecontrol.models.node import NodeStatus
 from pvecontrol.models.task import PVETask
 from pvecontrol.models.vm import PVEVm
 from tests.fixtures.api import fake_ha_manager_status, fake_vm
-from tests.test_batch import FakeWatches, batched
+from tests.fixtures.batch import FakeWatches, batched
 from tests.testcase import PVEMigrationTestcase, fake_current_lock
 
 MAINTENANCE_URL = re.compile(r"https://host:8006/api2/json/nodes/[^/]+/maintenance")
@@ -59,15 +59,18 @@ class EvacuateBaseTestcase(PVEMigrationTestcase):
         migrate_errors=None,
         refresh=None,
         waited=None,
+        watches=None,
     ):
         """Run evacuate, locks are the locks read right before each migration, migrate_errors the API errors of the
-        migrations, both by vmid, refresh what the cluster refresh after each migration does"""
+        migrations, both by vmid, refresh what the cluster refresh after each migration does, waited what the wait for
+        each migration does and returns (a finished task with task_exitstatus by default), watches the fake
+        TaskWatch"""
         # cluster/tasks lists a finished task with its exit status and endtime
         task = PVETask(None, UPID, summary={"endtime": 1, "status": task_exitstatus})
         with (
             patch("pvecontrol.actions.node.PVECluster.create_from_config", return_value=self.cluster),
             patch.object(self.cluster, "refresh", side_effect=refresh),
-            patch("pvecontrol.batch.print_task", return_value=task, side_effect=waited),
+            batched(watches or FakeWatches(results=waited or (lambda: task))),
             patch.object(PVEVm, "current_lock", autospec=True, side_effect=fake_current_lock(locks)),
             patch.object(PVEVm, "migrate", autospec=True, side_effect=fake_migrate(migrate_errors)) as migrate,
         ):
@@ -478,7 +481,7 @@ class EvacuateHaMaintenanceBaseTestcase(EvacuateBaseTestcase):
             patch("pvecontrol.actions.node.PVECluster.create_from_config", return_value=self.cluster),
             patch.object(self.cluster, "refresh", side_effect=self._drain if drain else None) as refresh,
             patch("pvecontrol.actions.node.wait_drained", side_effect=wait_drained) as wait,
-            patch("pvecontrol.batch.print_task", return_value=task),
+            batched(FakeWatches(results=lambda: task)),
             patch.object(PVEVm, "current_lock", autospec=True, side_effect=fake_current_lock()),
             patch.object(PVEVm, "migrate", autospec=True, return_value="UPID") as migrate,
             self.assertLogs("root", level="DEBUG") as log,
@@ -674,8 +677,10 @@ class EvacuateBatchTestcase(EvacuateBaseTestcase):
 
     def test_batch(self):
         watches = FakeWatches(exitstatus={1: "migration aborted"})
-        with batched(watches), self.assertLogs("root", level="ERROR") as log:
-            result, calls = self._evacuate(["pve-devel-1", "--online", "--no-skip-stopped", "--batch", "2"])
+        with self.assertLogs("root", level="ERROR") as log:
+            result, calls = self._evacuate(
+                ["pve-devel-1", "--online", "--no-skip-stopped", "--batch", "2"], watches=watches
+            )
         assert result.exit_code == 1
         assert list(calls) == [100, 101]
         assert watches.events == [("start", 0), ("start", 1), ("end", 0), ("end", 1)]

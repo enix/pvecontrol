@@ -1,79 +1,21 @@
 import contextlib
 import io
-import os
 import signal
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import proxmoxer.core
+import requests
 from click.testing import CliRunner
 
 from pvecontrol.actions.node import evacuate as node_evacuate
-from pvecontrol.actions.storage import _target_has_room, evacuate as storage_evacuate
+from pvecontrol.actions.storage import _DiskMover, _target_has_room, evacuate as storage_evacuate
 from pvecontrol.actions.vm import migrate as vm_migrate
-from pvecontrol.batch import TaskWatch, run_tasks
+from pvecontrol.batch import Display, TaskWatch, run_tasks
 from pvecontrol.models.storage import StorageShared
-from pvecontrol.models.task import PVETask
+from tests.fixtures.batch import FakeWatches, batched, interrupt, task_upid
 from tests.test_ha_migration import HaMigrationTestcase, QMIGRATE_ENTRY, UPID_HAMIGRATE, UPID_QMIGRATE
-
-UPID = "UPID:pve-devel-1:00001234:00005678:6AE38CD2:qmigrate:100:root@pam:"
-
-
-def task_upid(item):
-    """The UPID of the task of a test item, the item as its id"""
-    return f"UPID:pve-devel-1:00001234:00005678:6AE38CD2:qmigrate:{item}:root@pam:"
-
-
-def interrupt(*_args, **_kwargs):
-    """Ctrl-C, as the terminal sends it"""
-    os.kill(os.getpid(), signal.SIGINT)
-
-
-class FakeWatches:
-    """Stands for batch.TaskWatch: the n-th task started is done after polls[n] polls (1 by default), with the exit
-    status exitstatus[n] ("OK" by default). events records ("start", n) and ("end", n) in order"""
-
-    def __init__(self, polls=None, exitstatus=None):
-        self.polls = polls or {}
-        self.exitstatus = exitstatus or {}
-        self.events = []
-
-    def __call__(self, _proxmox, upid):
-        index = sum(1 for event, _ in self.events if event == "start")
-        self.events.append(("start", index))
-        return _FakeWatch(self, index, upid)
-
-    def max_running(self):
-        running = top = 0
-        for event, _ in self.events:
-            running += 1 if event == "start" else -1
-            top = max(top, running)
-        return top
-
-
-class _FakeWatch:
-    def __init__(self, watches, index, upid):
-        self.watches, self.index, self.upid, self.current = watches, index, upid, upid
-        self.left = watches.polls.get(index, 1)
-        self.task = None
-        self.done = False
-
-    def poll(self):
-        self.left -= 1
-        if self.left <= 0 and not self.done:
-            self.done = True
-            status = self.watches.exitstatus.get(self.index, "OK")
-            self.task = PVETask(None, UPID, summary={"endtime": 1, "status": status})
-            self.watches.events.append(("end", self.index))
-        return self.done
-
-
-@contextlib.contextmanager
-def batched(watches):
-    """Run the batches with the fake watches, without waiting between the polls"""
-    with patch("pvecontrol.batch.TaskWatch", watches), patch("pvecontrol.batch.time.sleep"):
-        yield
 
 
 class RunTasksTestcase(unittest.TestCase):
@@ -82,7 +24,8 @@ class RunTasksTestcase(unittest.TestCase):
         self.proxmox = MagicMock()
         self.ended = []
 
-    def _run(self, items, size, watches, start=None, ready=None):
+    # pylint: disable-next=too-many-arguments
+    def _run(self, items, size, watches, start=None, ready=None, follow=False):
         with batched(watches):
             run_tasks(
                 self.proxmox,
@@ -91,15 +34,21 @@ class RunTasksTestcase(unittest.TestCase):
                 start or task_upid,
                 lambda item, task: self.ended.append((item, task.exitstatus if task else None)),
                 ready=ready,
+                follow=follow,
             )
 
-    def test_one_by_one_prints_and_waits_for_each_task(self):
-        task = PVETask(None, UPID, summary={"endtime": 1, "status": "OK"})
-        with patch("pvecontrol.batch.print_task", return_value=task) as print_task:
-            run_tasks(self.proxmox, ["a", "b"], 1, task_upid, lambda *args: self.ended.append(args))
-        assert [call.args[1] for call in print_task.call_args_list] == [task_upid("a"), task_upid("b")]
-        assert all(call.kwargs == {"wait": True, "exit_if_lost": False} for call in print_task.call_args_list)
-        assert self.ended == [("a", task), ("b", task)]
+    def test_one_by_one(self):
+        watches = FakeWatches(polls={0: 3})
+        self._run(["a", "b"], 1, watches)
+        assert watches.events == [("start", 0), ("end", 0), ("start", 1), ("end", 1)]
+        # The status of the task, then a dot per poll
+        assert watches.displays == [Display.DOTS, Display.DOTS]
+        assert self.ended == [("a", "OK"), ("b", "OK")]
+
+    def test_follow(self):
+        watches = FakeWatches()
+        self._run(["a"], 1, watches, follow=True)
+        assert watches.displays == [Display.LOG]
 
     def test_window(self):
         # Task 0 runs longer than task 1: task 2 takes the slot of task 1
@@ -107,6 +56,8 @@ class RunTasksTestcase(unittest.TestCase):
         self._run(["a", "b", "c"], 2, watches)
         assert watches.events == [("start", 0), ("start", 1), ("end", 1), ("start", 2), ("end", 2), ("end", 0)]
         assert watches.max_running() == 2
+        # The status of each task once it ended
+        assert watches.displays == [Display.END] * 3
         # A failure doesn't stop the others
         assert self.ended == [("b", "failed"), ("c", "OK"), ("a", "OK")]
         # The cluster is read again after each task
@@ -124,7 +75,7 @@ class RunTasksTestcase(unittest.TestCase):
         assert [item for item, _ in self.ended] == ["b", "c"]
 
     def test_item_not_ready_waits(self):
-        # a1 and a2 can't run together: b goes before a2
+        # The items of a group run one after the other, and in order: a2 waits for a1, which waits for x
         watches = FakeWatches(polls={0: 2, 1: 5})
         started = []
 
@@ -132,11 +83,13 @@ class RunTasksTestcase(unittest.TestCase):
             started.append(item)
             return task_upid(item)
 
-        self._run(
-            ["a1", "a2", "b"], 2, watches, start, ready=lambda item, running: item[0] not in {r[0] for r in running}
-        )
-        assert started == ["a1", "b", "a2"]
-        assert ("end", 0) in watches.events[: watches.events.index(("start", 2))]
+        def ready(item, running, waiting):
+            if item[0] in {other[0] for other in [*running, *waiting]}:
+                return False
+            return item != "a1" or "x" not in running
+
+        self._run(["x", "a1", "a2", "b"], 2, watches, start, ready)
+        assert started == ["x", "b", "a1", "a2"]
 
     def test_progress(self):
         watches = FakeWatches(polls={0: 3, 1: 3})
@@ -145,33 +98,22 @@ class RunTasksTestcase(unittest.TestCase):
         assert "Running: a, b" in "\n".join(logs.output)
 
     def test_interrupted_while_waiting(self):
-        with (
-            batched(FakeWatches()),
-            patch("pvecontrol.batch.time.sleep", side_effect=interrupt),
-            self.assertLogs(level="ERROR") as logs,
-            self.assertRaises(SystemExit) as exit_info,
-        ):
-            run_tasks(self.proxmox, ["a", "b", "c"], 2, task_upid, MagicMock())
-        assert exit_info.exception.code == 130
-        assert (
-            f"these tasks still run in Proxmox (follow them with task get UPID --follow): {task_upid('a')}, "
-            f"{task_upid('b')}" in "\n".join(logs.output)
-        )
-
-    def test_interrupted_one_by_one(self):
-        with (
-            contextlib.redirect_stdout(io.StringIO()) as output,
-            patch("pvecontrol.batch.print_task", side_effect=interrupt),
-            self.assertLogs(level="ERROR") as logs,
-            self.assertRaises(SystemExit) as exit_info,
-        ):
-            run_tasks(self.proxmox, ["a", "b"], 1, task_upid, MagicMock())
-        assert exit_info.exception.code == 130
-        assert f"still run in Proxmox (follow them with task get UPID --follow): {task_upid('a')}" in (
-            "\n".join(logs.output)
-        )
-        # The message doesn't follow the dots of the wait on the same line
-        assert output.getvalue() == "\n"
+        for size in [1, 2]:
+            watches = FakeWatches(polls={0: 3, 1: 3})
+            with (
+                batched(watches, sleep=interrupt),
+                self.assertLogs(level="ERROR") as logs,
+                self.assertRaises(SystemExit) as exit_info,
+            ):
+                run_tasks(self.proxmox, ["a", "b", "c"], size, task_upid, MagicMock())
+            assert exit_info.exception.code == 130
+            running = ", ".join(task_upid(item) for item in ["a", "b"][:size])
+            assert (
+                f"these tasks still run in Proxmox (follow them with task get UPID --follow): {running}"
+                in "\n".join(logs.output)
+            ), (size)
+            # No task started after the interruption
+            assert len(watches.displays) == size
 
     def test_interrupted_while_starting(self):
         # The API call that starts the task is not cut: its UPID comes back and is listed, no other task starts
@@ -184,17 +126,14 @@ class RunTasksTestcase(unittest.TestCase):
 
         for size in [1, 2]:
             started.clear()
-
             with (
                 batched(FakeWatches()),
-                patch("pvecontrol.batch.print_task") as print_task,
                 self.assertLogs(level="ERROR") as logs,
                 self.assertRaises(SystemExit) as exit_info,
             ):
                 run_tasks(self.proxmox, ["a", "b"], size, start, MagicMock())
             assert exit_info.exception.code == 130
             assert started == ["a"], size
-            print_task.assert_not_called()
             assert f"still run in Proxmox (follow them with task get UPID --follow): {task_upid('a')}" in (
                 "\n".join(logs.output)
             )
@@ -226,42 +165,61 @@ class RunTasksTestcase(unittest.TestCase):
             run_tasks(self.proxmox, ["a"], 2, task_upid, MagicMock())
         assert signal.getsignal(signal.SIGINT) is previous
 
-    def test_ha_migration_listed_by_its_qmigrate_task(self):
-        # The hamigrate request ended already, the HA manager runs the migration in its own task
-        self.proxmox.api.cluster.tasks.get.return_value = [QMIGRATE_ENTRY]
-        with (
-            patch("pvecontrol.batch.print_task", side_effect=interrupt),
-            self.assertLogs(level="ERROR") as logs,
-            self.assertRaises(SystemExit),
-        ):
-            run_tasks(self.proxmox, ["a"], 1, lambda _item: UPID_HAMIGRATE, MagicMock())
-        assert f"still run in Proxmox (follow them with task get UPID --follow): {UPID_QMIGRATE}" in (
-            "\n".join(logs.output)
-        )
-
 
 class TaskWatchTestcase(HaMigrationTestcase):
     """A hamigrate request, the qmigrate task the HA manager starts on its next round, then the end of its migrate
     state, as print_task() follows them, one call per poll"""
 
-    def _watch(self, upid=UPID_HAMIGRATE, polls=20):
-        watch = TaskWatch(self.proxmox, upid)
-        with contextlib.redirect_stdout(io.StringIO()):
-            for count in range(1, polls + 1):
+    def setUp(self):
+        super().setUp()
+        # TaskWatch reads the tasks from their node itself
+        self.proxmox.api.nodes.return_value.tasks.side_effect = lambda upid: self.endpoints[upid]
+        self.output = ""
+
+    def _watch(self, upid=UPID_HAMIGRATE, polls=20, display=Display.END):
+        watch = TaskWatch(self.proxmox, upid, display)
+        count = None
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            for poll in range(1, polls + 1):
                 if watch.poll():
-                    return watch, count
-        return watch, None
+                    count = poll
+                    break
+        self.output = output.getvalue()
+        return watch, count
+
+    def _status_calls(self, upid):
+        return self.endpoints[upid].status.get.call_count
 
     def test_ha_migration(self):
         watch, polls = self._watch()
         # The request ends, the HA manager starts its task on the second look, the task runs, then its HA state leaves
         # migrate on the second look
         assert polls == 7
-        assert [call.args[0] for call in self.proxmox.get_task.call_args_list] == [UPID_HAMIGRATE, UPID_QMIGRATE]
+        assert self._status_calls(UPID_HAMIGRATE) == 1
+        assert self._status_calls(UPID_QMIGRATE) == 2
         assert self.cluster_tasks.call_count == 2
         assert self.ha_status.call_count == 2
         assert watch.task.upid == UPID_QMIGRATE
         assert watch.upid == UPID_HAMIGRATE
+        # The status of each task once it ended
+        assert self.output.count(UPID_HAMIGRATE) == 1
+        assert self.output.count(UPID_QMIGRATE) == 1
+
+    def test_running_upid(self):
+        watch = TaskWatch(self.proxmox, UPID_HAMIGRATE)
+        with contextlib.redirect_stdout(io.StringIO()):
+            watch.poll()
+            # Waiting for the HA manager to start its task: it is listed once it started
+            self.cluster_tasks.side_effect = None
+            self.cluster_tasks.return_value = [QMIGRATE_ENTRY]
+            assert watch.running_upid() == UPID_QMIGRATE
+            # Found, then running
+            for _ in range(2):
+                watch.poll()
+            assert watch.running_upid() == UPID_QMIGRATE
+            # The qmigrate task ended, the HA manager records it: nothing runs anymore
+            watch.poll()
+            assert watch.running_upid() is None
 
     def test_failed_request_is_not_followed(self):
         self.endpoints[UPID_HAMIGRATE] = self._endpoint([{"status": "stopped", "exitstatus": "no such target"}])
@@ -284,7 +242,7 @@ class TaskWatchTestcase(HaMigrationTestcase):
         assert watch.task.upid == UPID_QMIGRATE
         assert "still reports vm:110 as migrating" in "\n".join(logs.output)
 
-    def test_api_error_retried(self):
+    def test_ha_api_error_retried(self):
         error = proxmoxer.core.ResourceException(500, "Internal Server Error", "cluster/tasks")
         self.cluster_tasks.side_effect = [error, [QMIGRATE_ENTRY]]
         with self.assertLogs(level="WARNING") as logs:
@@ -292,7 +250,7 @@ class TaskWatchTestcase(HaMigrationTestcase):
         assert watch.task.upid == UPID_QMIGRATE
         assert f"Can't read the state of task {UPID_HAMIGRATE}, trying again" in "\n".join(logs.output)
 
-    def test_api_error_until_the_ha_timeout(self):
+    def test_ha_api_error_until_the_ha_timeout(self):
         self.cluster_tasks.side_effect = proxmoxer.core.ResourceException(500, "Internal Server Error", "")
         with patch("pvecontrol.batch.HA_MIGRATION_START_TIMEOUT", 0), self.assertLogs(level="WARNING") as logs:
             watch, _ = self._watch()
@@ -305,6 +263,44 @@ class TaskWatchTestcase(HaMigrationTestcase):
         assert watch.task.exitstatus == "OK"
         self.cluster_tasks.assert_not_called()
 
+    def test_status_error_retried(self):
+        # A timeout of the node, then it answers again: the task is not lost
+        error = requests.exceptions.Timeout("read timed out")
+        self.endpoints[UPID_QMIGRATE] = self._endpoint(
+            [{"status": "running"}, error, error, {"status": "stopped", "exitstatus": "OK"}]
+        )
+        with self.assertLogs(level="WARNING") as logs:
+            watch, polls = self._watch(UPID_QMIGRATE)
+        assert polls == 4
+        assert watch.task.exitstatus == "OK"
+        # Warned once, the cluster status read again on each error
+        assert "\n".join(logs.output).count("Can't read the state of task") == 1
+        assert self.proxmox.refresh.call_count == 2
+
+    def test_status_error_and_node_offline(self):
+        def node_goes_offline():
+            self.proxmox.is_node_online.return_value = False
+
+        self.proxmox.refresh.side_effect = node_goes_offline
+        self.endpoints[UPID_QMIGRATE] = self._endpoint(
+            [{"status": "running"}, proxmoxer.core.ResourceException(595, "Errors during connection", "")]
+        )
+        with self.assertLogs(level="ERROR") as logs:
+            watch, polls = self._watch(UPID_QMIGRATE)
+        assert polls == 2
+        assert watch.task.unknown()
+        # No call to the node once it is not online
+        assert self._status_calls(UPID_QMIGRATE) == 2
+        assert "Lost track of task" in "\n".join(logs.output)
+
+    def test_status_error_until_the_timeout(self):
+        error = proxmoxer.core.ResourceException(500, "Internal Server Error", "")
+        self.endpoints[UPID_QMIGRATE] = self._endpoint([{"status": "running"}, error])
+        with patch("pvecontrol.batch.TASK_ERROR_TIMEOUT", 0), self.assertLogs(level="ERROR"):
+            watch, polls = self._watch(UPID_QMIGRATE)
+        assert polls == 2
+        assert watch.task.unknown()
+
     def test_node_goes_offline(self):
         watch = TaskWatch(self.proxmox, UPID_QMIGRATE)
         assert not watch.poll()
@@ -313,8 +309,27 @@ class TaskWatchTestcase(HaMigrationTestcase):
         with contextlib.redirect_stdout(io.StringIO()), self.assertLogs(level="ERROR") as logs:
             assert watch.poll()
         assert watch.task.unknown()
-        assert self.endpoints[UPID_QMIGRATE].status.get.call_count == 1
+        assert self._status_calls(UPID_QMIGRATE) == 1
         assert "Lost track of task" in "\n".join(logs.output)
+
+    def test_dots(self):
+        self.endpoints[UPID_QMIGRATE] = self._endpoint(
+            [{"status": "running"}, {"status": "running"}, {"status": "stopped", "exitstatus": "OK"}]
+        )
+        watch, _ = self._watch(UPID_QMIGRATE, display=Display.DOTS)
+        # The status of the running task, a dot per poll, then the status of the task ended on a line of its own
+        assert self.output.count(UPID_QMIGRATE) == 2
+        assert "\n..\n" in self.output
+        assert not watch.dots
+
+    def test_log(self):
+        endpoint = self._endpoint([{"status": "running"}, {"status": "stopped", "exitstatus": "OK"}])
+        endpoint.log.get.side_effect = [[{"n": 1, "t": "starting migration"}], [{"n": 2, "t": "TASK OK"}]]
+        self.endpoints[UPID_QMIGRATE] = endpoint
+        self._watch(UPID_QMIGRATE, display=Display.LOG)
+        assert "log output, follow mode\nstarting migration\nTASK OK\n" in self.output
+        # The log is read from the last line read
+        assert [call.kwargs["start"] for call in endpoint.log.get.call_args_list] == [0, 1]
 
 
 class BatchOptionsTestcase(unittest.TestCase):
@@ -383,3 +398,23 @@ class TargetRoomTestcase(unittest.TestCase):
         with self.assertLogs(level="WARNING") as logs:
             assert not _target_has_room(self.proxmox, move, reserves, running + [self._move(6)])
         assert "has 14.0 GiB free now" in "\n".join(logs.output)
+
+
+class DiskMoverReadyTestcase(unittest.TestCase):
+    """The moves of storage evacuate wait for the moves of their VM, running or waiting"""
+
+    def _move(self, vmid, target):
+        return SimpleNamespace(
+            vm=SimpleNamespace(vmid=vmid),
+            target=SimpleNamespace(node="pve-devel-1", storage=target, shared=StorageShared.LOCAL),
+        )
+
+    def test_ready(self):
+        mover = _DiskMover(MagicMock(), {}, {}, (False, None), False)
+        other = self._move(200, "zfs")
+        scsi0, efidisk0 = self._move(100, "lvm"), self._move(100, "lvm")
+        assert mover.ready(scsi0, [other], [])
+        # A disk of a VM moving waits
+        assert not mover.ready(efidisk0, [scsi0], [])
+        # So does a disk after one of its VM waiting (for room): it would take its name on the target
+        assert not mover.ready(efidisk0, [other], [scsi0])
