@@ -226,9 +226,11 @@ def print_plan(plan):
 def migrate_plan(proxmox, plan, left, options, evacuated=None):
     """Migrate the VMs of the plan, options.batch at once, waiting for each one, return the failed ones: one failure
     doesn't stop the others. The VMs of a source node that is not online anymore are left out. A dry run reads the
-    lock and runs the Proxmox precheck"""
+    lock and runs the Proxmox precheck. evacuated is the node node evacuate empties, see _current_vm()"""
     failed = []
     offline = set()
+    # The node each VM is migrated from, by vmid: it may have moved since the plan was made
+    sources = {}
     # The confirmation may have waited long: a VM may have moved, a node gone offline
     try:
         proxmox.refresh()
@@ -240,6 +242,7 @@ def migrate_plan(proxmox, plan, left, options, evacuated=None):
         vm = _current_vm(proxmox, planned, dest, left, evacuated, offline)
         if vm is None:
             return None
+        sources[vm.vmid] = vm.node
         # The cluster status read again may tell a storage went unavailable on the target since the plan was made
         missing = _missing_storages(proxmox, dest.node, _vm_storages(proxmox, vm, warn=False))
         if missing:
@@ -284,8 +287,7 @@ def migrate_plan(proxmox, plan, left, options, evacuated=None):
         start,
         end,
         follow=options.follow,
-        # The VM may have moved since the plan was made
-        describe=lambda item: f"VM {item[0].vmid} ({(proxmox.get_vm(item[0].vmid) or item[0]).node} -> {item[1].node})",
+        describe=lambda item: f"VM {item[0].vmid} ({sources.get(item[0].vmid, item[0].node)} -> {item[1].node})",
     )
     return failed
 
@@ -308,6 +310,13 @@ def _current_vm(proxmox, planned, dest, left, evacuated, offline):
     if evacuated and vm.node != evacuated:
         logging.info("VM %s (%s) left node %s meanwhile, it is on %s, skipping", vm.vmid, vm.name, evacuated, vm.node)
         return None
+    # Every API call proxied to a node that is not online fails or hangs until the timeout
+    if not proxmox.is_node_online(vm.node):
+        if vm.node not in offline:
+            logging.error("Node %s is not online anymore, its VMs left are not migrated", vm.node)
+            offline.add(vm.node)
+        left["offline"].append(vm)
+        return None
     if vm.node != planned.node:
         logging.warning(
             "VM %s (%s) moved from %s to %s since the plan was made, it is migrated from %s",
@@ -317,13 +326,6 @@ def _current_vm(proxmox, planned, dest, left, evacuated, offline):
             vm.node,
             vm.node,
         )
-    # Every API call proxied to a node that is not online fails or hangs until the timeout
-    if not proxmox.is_node_online(vm.node):
-        if vm.node not in offline:
-            logging.error("Node %s is not online anymore, its VMs left are not migrated", vm.node)
-            offline.add(vm.node)
-        left["offline"].append(vm)
-        return None
     return vm
 
 
