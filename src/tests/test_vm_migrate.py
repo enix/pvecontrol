@@ -569,6 +569,26 @@ class VmMigrateBatchTestcase(VmMigrateBaseTestcase):
             "UPID:pve-devel-1:00001234:00005678:6AE38CD2:qmigrate:101:root@pam:"
         )
 
+    def test_interrupted_during_the_checks(self):
+        # Ctrl-C while the lock of VM 101 is read: VM 101 is not migrated, VM 100 is listed as running
+        class Locks(dict):
+            def get(self, vmid, default=None):
+                if vmid == 101:
+                    interrupt()
+                return super().get(vmid, default)
+
+        result, calls = self._migrate(
+            ["100", "101", "102", "-t", "pve-devel-3", "--online", "--batch", "2"],
+            locks=Locks({999: ""}),
+            watches=FakeWatches(polls={0: 3}),
+        )
+        assert result.exit_code == 130
+        assert list(calls) == [100]
+        assert self._logged(
+            "Interrupted, these tasks still run in Proxmox (follow them with task get UPID --follow): "
+            "UPID:pve-devel-1:00001234:00005678:6AE38CD2:qmigrate:100:root@pam:"
+        )
+
     def test_wait_still_accepted(self):
         result, calls = self._migrate(["100", "-t", "pve-devel-3", "--online", "--wait"])
         assert result.exit_code == 0, result.output
