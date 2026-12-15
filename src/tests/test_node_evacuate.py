@@ -24,10 +24,14 @@ UPID = "UPID:pve-devel-1:00001234:00005678:6AE38CD2:qmigrate:100:root@pam:"
 def fake_migrate(errors=None):
     """PVEVm.migrate() raising the API error of each VM in errors, by vmid"""
 
-    def migrate(vm, *_args, dry_run=False):
+    def migrate(vm, *_args, dry_run=False, cancelled=None):
         if vm.vmid in (errors or {}):
             raise proxmoxer.core.ResourceException(500, "Internal Server Error", errors[vm.vmid])
-        return None if dry_run else f"UPID:{vm.node}:00001234:00005678:6AE38CD2:qmigrate:{vm.vmid}:root@pam:"
+        return (
+            None
+            if dry_run or (cancelled and cancelled())
+            else f"UPID:{vm.node}:00001234:00005678:6AE38CD2:qmigrate:{vm.vmid}:root@pam:"
+        )
 
     return migrate
 

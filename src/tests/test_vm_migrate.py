@@ -460,6 +460,18 @@ class VmMigrateApiTestcase(VmMigrateBaseTestcase):
         assert watches.displays == [Display.DOTS]
 
     @responses.activate
+    def test_cancelled_after_the_precheck(self):
+        # A Ctrl-C during the precheck: the migration is not started
+        responses.get(self.MIGRATE_URL, body=json.dumps({"data": {"local_disks": []}}))
+        responses.post(self.MIGRATE_URL, body=json.dumps({"data": UPID}))
+        vm = self.cluster.get_vm(100)
+        assert vm.migrate("pve-devel-2", True, cancelled=lambda: True) is None
+        assert len(self._calls("GET")) == 1
+        assert not self._calls("POST")
+        assert vm.migrate("pve-devel-2", True, cancelled=lambda: False) == UPID
+        assert len(self._calls("POST")) == 1
+
+    @responses.activate
     def test_migrate_with_local_disks(self):
         result, _ = self._run(["--target", "pve-devel-2", "--online"], local_disks=[{"volid": "local:100/disk"}])
 
@@ -583,7 +595,9 @@ class VmMigrateBatchTestcase(VmMigrateBaseTestcase):
             watches=FakeWatches(polls={0: 3}),
         )
         assert result.exit_code == 130
-        assert list(calls) == [100]
+        # The migration of VM 101 is cancelled after its precheck: only VM 100 has a task
+        assert list(calls) == [100, 101]
+        assert len(self.watches.displays) == 1
         assert self._logged(
             "Interrupted, these tasks still run in Proxmox (follow them with task get UPID --follow): "
             "UPID:pve-devel-1:00001234:00005678:6AE38CD2:qmigrate:100:root@pam:"

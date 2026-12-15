@@ -257,8 +257,8 @@ def migrate_plan(proxmox, plan, left, options):
                 logging.warning("VM %s (%s) is now locked (%s), skipping", vm.vmid, vm.name, vm.lock)
                 left["locked"].append(vm)
                 return None
-            # A Ctrl-C during the checks: no task started, run_tasks() exits
-            upid = None if stop_requested() else vm.migrate(dest.node, options.online, dry_run=options.dry_run)
+            # A Ctrl-C during the checks, the precheck of the migration included: no task started, run_tasks() exits
+            upid = vm.migrate(dest.node, options.online, dry_run=options.dry_run, cancelled=stop_requested)
         except proxmoxer.core.ResourceException as e:
             logging.error("Error migrating VM %s (%s): %s", vm.vmid, vm.name, e)
             failed.append(vm)
