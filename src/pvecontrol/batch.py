@@ -1,15 +1,15 @@
 """Run the tasks of a plan, up to a number of them at once, waiting for each one: Proxmox VE has no queue, the tasks
 started at once all run in parallel. Shared by node evacuate, vm migrate and storage evacuate"""
 
-import contextlib
 import logging
 import signal
 import sys
 import time
+from enum import Enum
 
 from proxmoxer.tools import Tasks
 
-from pvecontrol.models.task import TaskRunningStatus
+from pvecontrol.models.task import PVETask, TaskRunningStatus
 from pvecontrol.utils import (
     HA_MIGRATION_SETTLE_TIMEOUT,
     HA_MIGRATION_START_TIMEOUT,
@@ -17,55 +17,141 @@ from pvecontrol.utils import (
     exitstatus_ok,
     find_ha_migration_upid,
     ha_migrating,
-    print_task,
     print_taskstatus,
 )
 
 POLL_INTERVAL = 2
 PROGRESS_INTERVAL = 30
+# How long the node of a running task may fail to answer before the task is lost
+TASK_ERROR_TIMEOUT = 120
+
+
+class Display(Enum):
+    """What a TaskWatch prints of its task: its status once it ended, or its status, then a dot per poll or its log"""
+
+    END = 1
+    DOTS = 2
+    LOG = 3
 
 
 class TaskWatch:
-    """Wait for the end of a task without blocking: poll() reads its state once. As print_task() does, a hamigrate
-    request is followed by the qmigrate task the HA manager runs, then by the end of the migrate state of the VM"""
+    """Wait for the end of a task: poll() reads its state once. A hamigrate request is followed by the qmigrate task
+    the HA manager runs, then by the end of the migrate state of the VM, as print_task() does.
 
-    def __init__(self, proxmox, upid):
+    An API error is retried on the next poll: the HA timeouts still apply, and a task whose node is not online
+    anymore, or didn't answer for TASK_ERROR_TIMEOUT, is lost (UNKNOWN)."""
+
+    def __init__(self, proxmox, upid, display=Display.END):
         self.upid = upid
         # The task that tells the result once done: the qmigrate task of an HA migration, None when it never started
         self.task = None
         self.done = False
         # The task waited for now: the qmigrate task of an HA migration once the HA manager started it
         self.current = upid
+        # A line of dots is open on stdout
+        self.dots = False
         self._proxmox = proxmox
+        self._display = display
         self._sid = None
         # The end of the HA step waited for, None while a task runs
         self._deadline = None
+        # Since when the node of the task doesn't answer, None while it does
+        self._failing_since = None
+        self._lastline = 0
+        self._shown = False
         self._step = self._poll_task
 
     def poll(self):
-        """Read the state of the task once, return True once it is done. An API error is retried on the next poll"""
+        """Read the state of the task once, return True once it is done"""
         try:
             self._step()
         except NODE_ERRORS as e:
-            logging.warning("Can't read the state of task %s, trying again: %s", self.current, e)
-            if self._deadline is not None and time.monotonic() >= self._deadline:
-                self._expired()
+            self._error(e)
         return self.done
+
+    def running_upid(self):
+        """The task still running in Proxmox, None once its wait is over: the qmigrate task of an HA migration once
+        the HA manager started it, the hamigrate request before"""
+        if self.done or self._step == self._poll_ha_settled:
+            return None
+        if self._step == self._poll_ha_start:
+            try:
+                return find_ha_migration_upid(self._proxmox, self.upid) or self.upid
+            except NODE_ERRORS:
+                return self.upid
+        return self.current
 
     def _poll_task(self):
         if self.task is None or self.task.upid != self.current:
-            self.task = self._proxmox.get_task(self.current)
-            if self.task is None:
-                logging.error("Task %s not found", self.current)
-                self.done = True
-                return
-        elif not self._proxmox.is_node_online(self.task.node):
-            # Every call proxied to a node that is not online fails or hangs until the timeout
-            self.task.runningstatus = TaskRunningStatus.UNKNOWN
-        else:
-            self.task.refresh()
+            self._shown = False
+            self._lastline = 0
+            if self._proxmox.is_node_online(Tasks.decode_upid(self.current)["node"]):
+                self.task = PVETask(self._proxmox.api, self.current, summary={})
+            else:
+                # Every call proxied to a node that is not online fails or hangs: cluster/tasks tells what it knows
+                self.task = self._proxmox.get_task(self.current)
+                if self.task is None:
+                    logging.error("Task %s not found", self.current)
+                    self.done = True
+                    return
         if self.task.running():
+            if self._proxmox.is_node_online(self.task.node):
+                self.task.refresh(raise_errors=True)
+            else:
+                self.task.runningstatus = TaskRunningStatus.UNKNOWN
+        self._failing_since = None
+        self._show_progress()
+        if not self.task.running():
+            self._task_ended()
+
+    def _error(self, error):
+        if self._step != self._poll_task:
+            logging.warning("Can't read the state of task %s, trying again: %s", self.current, error)
+            if time.monotonic() >= self._deadline:
+                self._expired()
             return
+        now = time.monotonic()
+        if self._failing_since is None:
+            self._failing_since = now
+            logging.warning("Can't read the state of task %s, trying again: %s", self.current, error)
+        # The node may have gone offline: read the cluster status again before calling it
+        try:
+            self._proxmox.refresh()
+        except NODE_ERRORS as e:
+            logging.debug("Can't read the cluster status: %s", e)
+        node = Tasks.decode_upid(self.current)["node"]
+        if not self._proxmox.is_node_online(node) or now - self._failing_since >= TASK_ERROR_TIMEOUT:
+            if self.task is None:
+                self.task = PVETask(self._proxmox.api, self.current, summary={})
+            self.task.runningstatus = TaskRunningStatus.UNKNOWN
+            self._task_ended()
+
+    def _show_progress(self):
+        if self._display == Display.END:
+            return
+        if not self._shown:
+            self._shown = True
+            if self.task.running():
+                print_taskstatus(self.task)
+                if self._display == Display.LOG:
+                    print("log output, follow mode")
+        if self._display == Display.LOG:
+            self._print_log()
+        elif self.task.running():
+            print(".", end="", flush=True)
+            self.dots = True
+
+    def _print_log(self):
+        if self.task.unknown() or self.task.vanished():
+            return
+        for line in self.task.log(limit=0, start=self._lastline):
+            print(str(line["t"]))
+            self._lastline = max(self._lastline, line["n"])
+
+    def _task_ended(self):
+        if self.dots:
+            print("")
+            self.dots = False
         print_taskstatus(self.task)
         if self.task.unknown():
             logging.error("Lost track of task %s, node %s can't be reached anymore", self.task.upid, self.task.node)
@@ -112,58 +198,21 @@ def run_tasks(proxmox, items, size, start, end, *, follow=False, ready=None, des
 
     start(item) runs the checks of the item and starts its task: it returns the UPID, None when the item is left out
     (it reports why). end(item, task) gets the task that tells the result, None when an HA migration never started.
-    ready(item, running) tells whether item may start while the running items run: an item not ready waits, the next
-    ones go first. The cluster is read again once a task ends, before the next ones start. With size 1, the task is
-    printed as print_task() does, following its log with follow.
+    ready(item, running, waiting) tells whether item may start while the running items run, waiting being the items
+    before it that wait: an item not ready waits, the next ones go first. The cluster is read again once a task ends,
+    before the next ones start. With size 1, the status of the task and a dot per poll are printed, or its log with
+    follow; above 1, the status of each task once it ended.
 
-    Ctrl-C stops starting tasks and exits 130, listing the tasks left running in Proxmox: at once while waiting for
-    them, right after the start of a task while one starts, so that its UPID is known. A second Ctrl-C exits at once.
+    Ctrl-C stops starting tasks and exits 130 within a poll, listing the tasks left running in Proxmox. A second
+    Ctrl-C exits at once.
     """
     runner = _Runner(proxmox, start, end, describe)
-    previous = signal.signal(signal.SIGINT, runner.interruption.handle)
+    display = Display.LOG if follow else Display.DOTS if size == 1 else Display.END
+    previous = signal.signal(signal.SIGINT, runner.handle_interrupt)
     try:
-        if size == 1:
-            runner.one_by_one(items, follow)
-        else:
-            runner.window(items, size, ready or (lambda _item, _running: True))
-    except _Interrupted:
-        runner.interrupted()
+        runner.run(items, size, ready or (lambda _item, _running, _waiting: True), display)
     finally:
         signal.signal(signal.SIGINT, previous)
-
-
-class _Interrupted(Exception):
-    """A first Ctrl-C, raised where the tasks running are known"""
-
-
-class _Interruption:
-    """The SIGINT handler of run_tasks(). The pvecontrol group exits 130 at once on SIGINT, which would lose the tasks
-    running, or a task started whose UPID didn't come back yet"""
-
-    def __init__(self):
-        self.requested = False
-        self._waiting = False
-
-    def handle(self, _signum, _frame):
-        if self.requested:
-            sys.exit(130)
-        self.requested = True
-        if self._waiting:
-            raise _Interrupted
-
-    @contextlib.contextmanager
-    def waiting(self):
-        """While waiting for the tasks, a Ctrl-C stops at once. Elsewhere, it stops at the next check()"""
-        self.check()
-        self._waiting = True
-        try:
-            yield
-        finally:
-            self._waiting = False
-
-    def check(self):
-        if self.requested:
-            raise _Interrupted
 
 
 class _Runner:
@@ -174,88 +223,69 @@ class _Runner:
         self.start = start
         self.end = end
         self.describe = describe
-        self.interruption = _Interruption()
-        # The items running and their TaskWatch, the UPID of the task waited for by print_task() one by one
+        # The items running and their TaskWatch
         self.running = []
-        self.upid = None
+        self.interrupted = False
 
-    def one_by_one(self, items, follow):
-        for item in items:
-            self.interruption.check()
-            self.upid = self._start(item)
-            if not self.upid:
-                continue
-            self.proxmox.refresh()
-            with self.interruption.waiting():
-                # A task lost, or a migration the HA manager didn't start, fails this item only: the next ones go on
-                task = print_task(self.proxmox, self.upid, follow, wait=True, exit_if_lost=False)
-            self.upid = None
-            # The node of the next task may have gone offline during this one: read its status again before calling it
-            self.proxmox.refresh()
-            self.end(item, task)
-        self.interruption.check()
+    def handle_interrupt(self, _signum, _frame):
+        """The SIGINT handler: the pvecontrol group exits 130 at once, which would lose the tasks running, or a task
+        started whose UPID didn't come back yet. Raised anywhere, an exception could land in a logging call, which
+        swallows it: the first Ctrl-C is only recorded, checked between the polls"""
+        if self.interrupted:
+            sys.exit(130)
+        self.interrupted = True
 
-    def window(self, items, size, ready):
+    def run(self, items, size, ready, display):
         pending = list(items)
         progress = time.monotonic() + PROGRESS_INTERVAL
         while pending or self.running:
-            self._start_ready(pending, size, ready)
+            self._start_ready(pending, size, ready, display)
             if not self.running:
                 continue
-            with self.interruption.waiting():
-                time.sleep(POLL_INTERVAL)
-                for _, watch in self.running:
-                    watch.poll()
+            time.sleep(POLL_INTERVAL)
+            for _, watch in self.running:
+                watch.poll()
+            self._check_interrupted()
             for item, watch in [(item, watch) for item, watch in self.running if watch.done]:
                 self.running.remove((item, watch))
                 # The node of the next task may have gone offline meanwhile, the storages filled
                 self.proxmox.refresh()
                 self.end(item, watch.task)
-            if self.running and time.monotonic() >= progress:
+            if size > 1 and self.running and time.monotonic() >= progress:
                 logging.info("Running: %s", ", ".join(self.describe(item) for item, _ in self.running))
                 progress = time.monotonic() + PROGRESS_INTERVAL
-        self.interruption.check()
+        self._check_interrupted()
 
-    def _start_ready(self, pending, size, ready):
+    def _start_ready(self, pending, size, ready, display):
         """Start the pending items that may start, until size of them run"""
+        waiting = []
         for item in list(pending):
             if len(self.running) >= size:
                 return
             # Nothing running: the item can't wait for anything, it starts whatever ready says
-            if self.running and not ready(item, [running_item for running_item, _ in self.running]):
+            if self.running and not ready(item, [running_item for running_item, _ in self.running], waiting):
+                waiting.append(item)
                 continue
-            self.interruption.check()
+            self._check_interrupted()
             pending.remove(item)
-            upid = self._start(item)
+            # A Ctrl-C meanwhile waits for the UPID: the task may be started already
+            upid = self.start(item)
             if upid:
-                self.running.append((item, TaskWatch(self.proxmox, upid)))
+                logging.debug("Task UPID: %s", upid)
+                self.running.append((item, TaskWatch(self.proxmox, upid, display)))
+            self._check_interrupted()
 
-    def _start(self, item):
-        # A Ctrl-C meanwhile waits for the UPID: the task may be started already
-        upid = self.start(item)
-        if upid:
-            logging.debug("Task UPID: %s", upid)
-        return upid
-
-    def interrupted(self):
-        """Exit 130, listing the tasks still running in Proxmox"""
-        upids = [self._running_upid(watch.current) for _, watch in self.running if not watch.done]
-        if self.upid:
-            # The dots of print_task() waiting for the task end no line
+    def _check_interrupted(self):
+        """Exit 130 after a Ctrl-C, listing the tasks still running in Proxmox"""
+        if not self.interrupted:
+            return
+        if any(watch.dots for _, watch in self.running):
+            # The line of dots of the wait
             print("")
-            upids.append(self._running_upid(self.upid))
+        upids = [upid for upid in (watch.running_upid() for _, watch in self.running) if upid]
         if upids:
             logging.error(
                 "Interrupted, these tasks still run in Proxmox (follow them with task get UPID --follow): %s",
                 ", ".join(upids),
             )
         sys.exit(130)
-
-    def _running_upid(self, upid):
-        """The qmigrate task the HA manager started for a hamigrate request, the request itself until it started"""
-        if Tasks.decode_upid(upid)["type"] != "hamigrate":
-            return upid
-        try:
-            return find_ha_migration_upid(self.proxmox, upid) or upid
-        except NODE_ERRORS:
-            return upid

@@ -9,11 +9,12 @@ import responses
 from click.testing import CliRunner
 
 from pvecontrol import pvecontrol
+from pvecontrol.batch import Display
 from pvecontrol.models.node import NodeStatus
 from pvecontrol.models.task import PVETask, TaskRunningStatus
 from pvecontrol.models.vm import PVEVm
 from tests.fixtures.api import DEFAULT_VM_CONFIG, fake_storage_resource, fake_vm
-from tests.test_batch import FakeWatches, batched, interrupt
+from tests.fixtures.batch import FakeWatches, batched, interrupt
 from tests.test_node_evacuate import fake_migrate
 from tests.testcase import PVEMigrationTestcase, fake_current_lock
 
@@ -43,27 +44,39 @@ class VmMigrateBaseTestcase(PVEMigrationTestcase):
     # Set by _migrate(): the messages logged by the run
     log = ()
 
-    # pylint: disable-next=too-many-arguments
-    # Set by _migrate(): the print_task() mock
-    print_task = None
+    # Set by _migrate(): the fake TaskWatch, which records the tasks waited for
+    watches = None
 
+    # Each option of the run is an argument, they are most of the locals
+    # pylint: disable-next=too-many-locals
     def _migrate(
-        self, args, confirmation="yes", task_exitstatus="OK", locks=None, migrate_errors=None, refresh=None, tasks=None
+        self,
+        args,
+        confirmation="yes",
+        task_exitstatus="OK",
+        locks=None,
+        migrate_errors=None,
+        refresh=None,
+        tasks=None,
+        watches=None,
+        sleep=None,
     ):
         """Run vm migrate, return its result and the target, online and dry run of each migration, by vmid. tasks are
-        the tasks print_task() returns, one per migration, a finished one with task_exitstatus by default"""
+        the tasks waited for, one per migration, a finished one with task_exitstatus by default; watches the fake
+        TaskWatch, sleep what the wait between 2 polls does"""
         task = PVETask(None, UPID, summary={"endtime": 1, "status": task_exitstatus})
+        watches = watches or FakeWatches(results=tasks if tasks is not None else lambda: task)
         with (
             patch("pvecontrol.actions.vm.PVECluster.create_from_config", return_value=self.cluster),
             patch.object(self.cluster, "refresh", side_effect=refresh),
-            patch("pvecontrol.batch.print_task", return_value=task, side_effect=tasks) as print_task,
+            batched(watches, sleep),
             patch.object(PVEVm, "current_lock", autospec=True, side_effect=fake_current_lock(locks)),
             patch.object(PVEVm, "migrate", autospec=True, side_effect=fake_migrate(migrate_errors)) as migrate,
             self.assertLogs(level="DEBUG") as logs,
         ):
             result = CliRunner().invoke(pvecontrol, ["-c", "name", "vm", "migrate", *args], input=f"{confirmation}\n")
         self.log = [record.getMessage() for record in logs.records if record.levelno >= logging.INFO]
-        self.print_task = print_task
+        self.watches = watches
         calls = {
             call.args[0].vmid: (*call.args[1:], call.kwargs.get("dry_run", False)) for call in migrate.call_args_list
         }
@@ -284,11 +297,10 @@ class VmMigrateExecutionTestcase(VmMigrateBaseTestcase):
         result, calls = self._migrate(["100", "102", "-t", "pve-devel-3", "--online"], tasks=[lost, done])
         assert result.exit_code == 1
         assert list(calls) == [100, 102]
-        assert all(call.kwargs["exit_if_lost"] is False for call in self.print_task.call_args_list)
         assert self._logged("Migration failed for VM(s): 100")
 
     def test_ha_migration_not_started_does_not_stop_the_others(self):
-        # print_task() returns None when the HA manager didn't start the migration of VM 100
+        # No task tells the result when the HA manager didn't start the migration of VM 100
         done = PVETask(None, UPID, summary={"endtime": 1, "status": "OK"})
         result, calls = self._migrate(["100", "102", "-t", "pve-devel-3", "--online"], tasks=[None, done])
         assert result.exit_code == 1
@@ -415,14 +427,14 @@ class VmMigrateApiTestcase(VmMigrateBaseTestcase):
         responses.get(self.STATUS_URL, body=json.dumps({"data": status}))
         responses.get(self.MIGRATE_URL, body=json.dumps({"data": {"local_disks": local_disks or []}}))
         responses.post(self.MIGRATE_URL, body=json.dumps({"data": UPID}))
-        task = PVETask(None, UPID, summary={"endtime": 1, "status": "OK"})
+        watches = FakeWatches()
         with (
             patch("pvecontrol.actions.vm.PVECluster.create_from_config", return_value=self.cluster),
             patch.object(self.cluster, "refresh"),
-            patch("pvecontrol.batch.print_task", return_value=task) as mock_print_task,
+            batched(watches),
         ):
             result = CliRunner().invoke(pvecontrol, ["-c", "name", "vm", "migrate", "100", "--force", *args])
-        return result, mock_print_task
+        return result, watches
 
     def _calls(self, method):
         """The calls to the migrate endpoint"""
@@ -434,7 +446,7 @@ class VmMigrateApiTestcase(VmMigrateBaseTestcase):
 
     @responses.activate
     def test_migrate(self):
-        result, mock_print_task = self._run(["--target", "pve-devel-2", "--online"])
+        result, watches = self._run(["--target", "pve-devel-2", "--online"])
 
         assert result.exit_code == 0, result.output
         [check] = self._calls("GET")
@@ -443,7 +455,9 @@ class VmMigrateApiTestcase(VmMigrateBaseTestcase):
         assert "target=pve-devel-2" in migration.body
         assert "online=1" in migration.body
         assert "with-local-disks" not in migration.body
-        mock_print_task.assert_called_once_with(self.cluster, UPID, False, wait=True, exit_if_lost=False)
+        # Waited for, with the status of the task and a dot per poll
+        assert watches.events == [("start", 0), ("end", 0)]
+        assert watches.displays == [Display.DOTS]
 
     @responses.activate
     def test_migrate_with_local_disks(self):
@@ -455,26 +469,26 @@ class VmMigrateApiTestcase(VmMigrateBaseTestcase):
 
     @responses.activate
     def test_migrate_dry_run(self):
-        result, mock_print_task = self._run(["--target", "pve-devel-2", "--online", "--dry-run"])
+        result, watches = self._run(["--target", "pve-devel-2", "--online", "--dry-run"])
 
         assert result.exit_code == 0, result.output
         assert "Dry run, skipping migration" in result.stdout
         # The precheck still runs in dry run, the migration does not
         assert len(self._calls("GET")) == 1
         assert not self._calls("POST")
-        mock_print_task.assert_not_called()
+        assert not watches.events
 
     def _assert_locked(self, args):
         # The lock is read from the node right before the migration, cluster/resources may be older
         with self.assertLogs("root", level="WARNING") as log:
-            result, mock_print_task = self._run(["--target", "pve-devel-2", "--online", *args], lock="backup")
+            result, watches = self._run(["--target", "pve-devel-2", "--online", *args], lock="backup")
 
         assert result.exit_code == 1
         assert any("VM 100 (vm-100) is now locked (backup), skipping" in msg for msg in log.output)
         assert any("VM(s) not migrated, locked VM(s): 100" in msg for msg in log.output)
         assert not self._calls("GET")
         assert not self._calls("POST")
-        mock_print_task.assert_not_called()
+        assert not watches.events
 
     @responses.activate
     def test_migrate_locked(self):
@@ -491,8 +505,7 @@ class VmMigrateBatchTestcase(VmMigrateBaseTestcase):
 
     def _batch(self, args, watches=None):
         watches = watches or FakeWatches()
-        with batched(watches):
-            result, calls = self._migrate(args)
+        result, calls = self._migrate(args, watches=watches)
         return result, calls, watches
 
     def test_batch(self):
@@ -501,7 +514,7 @@ class VmMigrateBatchTestcase(VmMigrateBaseTestcase):
         assert list(calls) == [100, 101, 102]
         assert watches.max_running() == 2
         assert watches.events[:3] == [("start", 0), ("start", 1), ("end", 0)]
-        self.print_task.assert_not_called()
+        assert watches.displays == [Display.END] * 3
 
     def test_failure_does_not_stop_the_others(self):
         result, calls, _ = self._batch(
@@ -527,25 +540,27 @@ class VmMigrateBatchTestcase(VmMigrateBaseTestcase):
         assert result.exit_code == 0, result.output
         assert all(dry_run for *_, dry_run in calls.values())
         assert result.stdout.count("Dry run, skipping migration") == 2
-        assert watches.events == []
+        assert not watches.events
 
     def test_source_node_goes_offline(self):
         def node_goes_offline():
             self.cluster.find_node("pve-devel-1").status = NodeStatus.OFFLINE
 
         # VM 100 and VM 102 run at once, VM 101 is checked once one of them ended
-        with batched(FakeWatches()):
-            result, calls = self._migrate(
-                ["100", "102", "101", "-t", "pve-devel-3", "--online", "--batch", "2"], refresh=node_goes_offline
-            )
+        result, calls = self._migrate(
+            ["100", "102", "101", "-t", "pve-devel-3", "--online", "--batch", "2"], refresh=node_goes_offline
+        )
         assert result.exit_code == 1
         assert list(calls) == [100, 102]
         assert self._logged("VM(s) not migrated, the source node went offline before VM(s): 101")
 
     def test_interrupted(self):
         # Ctrl-C through the pvecontrol group, which exits 130 at once on SIGINT by itself
-        with batched(FakeWatches()), patch("pvecontrol.batch.time.sleep", side_effect=interrupt):
-            result, calls = self._migrate(["100", "101", "102", "-t", "pve-devel-3", "--online", "--batch", "2"])
+        result, calls = self._migrate(
+            ["100", "101", "102", "-t", "pve-devel-3", "--online", "--batch", "2"],
+            watches=FakeWatches(polls={0: 3, 1: 3}),
+            sleep=interrupt,
+        )
         assert result.exit_code == 130
         assert list(calls) == [100, 101]
         assert self._logged(
