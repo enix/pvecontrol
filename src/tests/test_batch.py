@@ -12,7 +12,7 @@ from click.testing import CliRunner
 from pvecontrol.actions.node import evacuate as node_evacuate
 from pvecontrol.actions.storage import _DiskMover, _target_has_room, evacuate as storage_evacuate
 from pvecontrol.actions.vm import migrate as vm_migrate
-from pvecontrol.batch import Display, TaskWatch, run_tasks
+from pvecontrol.batch import Display, TaskWatch, run_tasks, stop_requested
 from pvecontrol.models.storage import StorageShared
 from tests.fixtures.batch import FakeWatches, batched, interrupt, task_upid
 from tests.test_ha_migration import HaMigrationTestcase, QMIGRATE_ENTRY, UPID_HAMIGRATE, UPID_QMIGRATE
@@ -137,6 +137,28 @@ class RunTasksTestcase(unittest.TestCase):
             assert f"still run in Proxmox (follow them with task get UPID --follow): {task_upid('a')}" in (
                 "\n".join(logs.output)
             )
+
+    def test_interrupted_during_the_checks_of_a_start(self):
+        # A Ctrl-C while start() checks its item (reads its lock, its config): its task is not started
+        def start(item):
+            interrupt()
+            return None if stop_requested() else task_upid(item)
+
+        end = MagicMock()
+        with batched(FakeWatches()), self.assertRaises(SystemExit) as exit_info:
+            run_tasks(self.proxmox, ["a", "b"], 2, start, end)
+        assert exit_info.exception.code == 130
+        end.assert_not_called()
+        assert not stop_requested()
+
+    def test_refresh_error(self):
+        # The cluster read last is used, the tasks go on
+        self.proxmox.refresh.side_effect = proxmoxer.core.ResourceException(500, "Internal Server Error", "")
+        watches = FakeWatches()
+        with self.assertLogs(level="WARNING") as logs:
+            self._run(["a", "b", "c"], 2, watches)
+        assert [item for item, _ in self.ended] == ["a", "b", "c"]
+        assert "Can't read the cluster again, its state read last is used" in "\n".join(logs.output)
 
     def test_second_interrupt_exits_at_once(self):
         # An API call that hangs
@@ -294,12 +316,35 @@ class TaskWatchTestcase(HaMigrationTestcase):
         assert "Lost track of task" in "\n".join(logs.output)
 
     def test_status_error_until_the_timeout(self):
-        error = proxmoxer.core.ResourceException(500, "Internal Server Error", "")
-        self.endpoints[UPID_QMIGRATE] = self._endpoint([{"status": "running"}, error])
-        with patch("pvecontrol.batch.TASK_ERROR_TIMEOUT", 0), self.assertLogs(level="ERROR"):
-            watch, polls = self._watch(UPID_QMIGRATE)
+        # A node that doesn't answer loses the task, one that answers an error lost its status
+        for error, lost in [
+            (requests.exceptions.Timeout("read timed out"), "can't be reached anymore"),
+            (proxmoxer.core.ResourceException(500, "Internal Server Error", ""), "can't read its status"),
+        ]:
+            self.endpoints[UPID_QMIGRATE] = self._endpoint([{"status": "running"}, error])
+            with patch("pvecontrol.batch.TASK_ERROR_TIMEOUT", 0), self.assertLogs(level="ERROR") as logs:
+                watch, polls = self._watch(UPID_QMIGRATE)
+            assert polls == 2
+            assert watch.task.unknown() if lost.startswith("can't be") else watch.task.vanished()
+            assert f"Lost track of task {UPID_QMIGRATE}, node pve-devel-2 {lost}" in "\n".join(logs.output)
+
+    def test_log_error_does_not_hold_the_end(self):
+        # The log is only shown: the end of the task comes from its status
+        endpoint = self._endpoint([{"status": "running"}, {"status": "stopped", "exitstatus": "OK"}])
+        endpoint.log.get.side_effect = proxmoxer.core.ResourceException(500, "Internal Server Error", "")
+        self.endpoints[UPID_QMIGRATE] = endpoint
+        with self.assertLogs(level="WARNING") as logs:
+            watch, polls = self._watch(UPID_QMIGRATE, display=Display.LOG)
         assert polls == 2
-        assert watch.task.unknown()
+        assert watch.task.exitstatus == "OK"
+        assert endpoint.log.get.call_count == 1
+        assert "Can't read the log of task" in "\n".join(logs.output)
+
+    def test_ha_error_warned_once(self):
+        self.cluster_tasks.side_effect = proxmoxer.core.ResourceException(500, "Internal Server Error", "")
+        with self.assertLogs(level="WARNING") as logs:
+            self._watch(polls=10)
+        assert "\n".join(logs.output).count("Can't read the state of task") == 1
 
     def test_node_goes_offline(self):
         watch = TaskWatch(self.proxmox, UPID_QMIGRATE)
@@ -311,6 +356,31 @@ class TaskWatchTestcase(HaMigrationTestcase):
         assert watch.task.unknown()
         assert self._status_calls(UPID_QMIGRATE) == 1
         assert "Lost track of task" in "\n".join(logs.output)
+
+    def test_node_goes_offline_while_tasks_run(self):
+        # The real TaskWatch in run_tasks(): the 2 tasks of a node that goes offline are lost, and failed
+        upids = [UPID_QMIGRATE.replace(":110:", f":{vmid}:") for vmid in (111, 112)]
+        for upid in upids:
+            self.endpoints[upid] = self._endpoint([{"status": "running"}] * 5)
+        polls = []
+
+        def sleep(_seconds):
+            polls.append(True)
+            if len(polls) == 2:
+                self.proxmox.is_node_online.return_value = False
+
+        ended = []
+        with (
+            patch("pvecontrol.batch.time.sleep", side_effect=sleep),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertLogs(level="ERROR") as logs,
+        ):
+            run_tasks(self.proxmox, upids, 2, lambda upid: upid, lambda upid, task: ended.append((upid, task)))
+        assert [upid for upid, _ in ended] == upids
+        assert all(task.unknown() for _, task in ended)
+        # Read once while the node was online, never after
+        assert [self._status_calls(upid) for upid in upids] == [1, 1]
+        assert "\n".join(logs.output).count("Lost track of task") == 2
 
     def test_dots(self):
         self.endpoints[UPID_QMIGRATE] = self._endpoint(

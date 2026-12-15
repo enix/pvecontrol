@@ -81,7 +81,9 @@ ships as a `feat` (minor version).
    Decided on 2026-12-15, found in review: this holds for every `--batch`, and for the status and the log of the
    task too, which a timeout or an HTTP error made lost or vanished at once before. On an error reading the task
    from its node, the cluster is read again: a node not online anymore loses the task at once (no call to it); a node
-   still online is asked again on the next poll, and the task is lost once its node didn't answer for 120 s.
+   still online is asked again on the next poll, and the task is lost once its node didn't answer for 120 s; a node
+   that answers an error all along lost its status: the task vanished. An error reading the log of a followed task
+   stops following its log only. An error reading the cluster again after a task ended leaves the state read last.
 5. Ctrl-C stops starting tasks. The ones running go on in Proxmox: pvecontrol doesn't stop them, logs
    `Interrupted, these tasks still run in Proxmox: UPID...` (follow them with `task get UPID --follow`) and exits 130.
    Without a running task, it exits 130 as any other command.
@@ -92,7 +94,8 @@ ships as a `feat` (minor version).
    the `qmigrate` task of the HA manager once it started, the `hamigrate` request before.
    Decided on 2026-12-15, found in review: the handler only records the first Ctrl-C, checked before each start and
    after each poll (within 2 s): raised anywhere, it could land in a `logging` call, which swallows it. A task whose
-   wait is over (an HA migration waiting for the HA manager to record its end) is not listed.
+   wait is over (an HA migration waiting for the HA manager to record its end) is not listed. A Ctrl-C during the
+   checks before a task starts (its lock, its config) doesn't start it: they check it right before the API call.
 
 ### `node evacuate` and `vm migrate`
 

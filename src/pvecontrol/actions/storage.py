@@ -12,7 +12,7 @@ from pvecontrol.models.storage import PVEStorage, StorageShared, COLUMNS
 from pvecontrol.models.vm import VmStatus, vm_selected, COLUMNS as VM_COLUMNS
 from pvecontrol.models.volume import PVEVolume
 from pvecontrol.models.cluster import PVECluster
-from pvecontrol.batch import run_tasks
+from pvecontrol.batch import run_tasks, stop_requested
 from pvecontrol.cli import ResourceGroup, batch_option, check_batch_follow, filter_option, target_option
 from pvecontrol.utils import confirm
 
@@ -731,6 +731,9 @@ def _start_move(move, keep_source, disk_format, left):
             naturalsize(disk.size, binary=True),
         )
         left["changed"].append(move)
+        return None
+    # A Ctrl-C during the checks: no task started, run_tasks() exits
+    if stop_requested():
         return None
     return vm.move_disk(
         move.disk.key,

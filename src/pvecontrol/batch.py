@@ -17,6 +17,7 @@ from pvecontrol.utils import (
     exitstatus_ok,
     find_ha_migration_upid,
     ha_migrating,
+    node_unreachable,
     print_taskstatus,
 )
 
@@ -24,6 +25,15 @@ POLL_INTERVAL = 2
 PROGRESS_INTERVAL = 30
 # How long the node of a running task may fail to answer before the task is lost
 TASK_ERROR_TIMEOUT = 120
+
+# The _Runner of the run_tasks() call running, for stop_requested()
+_RUNNER = None
+
+
+def stop_requested():
+    """Tell whether a Ctrl-C asked to stop starting tasks: the start callbacks of run_tasks() check it right before the
+    API call that starts their task, after their own checks, which may take long"""
+    return bool(_RUNNER and _RUNNER.interrupted)
 
 
 class Display(Enum):
@@ -39,7 +49,8 @@ class TaskWatch:
     the HA manager runs, then by the end of the migrate state of the VM, as print_task() does.
 
     An API error is retried on the next poll: the HA timeouts still apply, and a task whose node is not online
-    anymore, or didn't answer for TASK_ERROR_TIMEOUT, is lost (UNKNOWN)."""
+    anymore, or didn't answer for TASK_ERROR_TIMEOUT, is lost (UNKNOWN). A node that answers an error for as long
+    makes it VANISHED. The log is not retried: it is only shown"""
 
     def __init__(self, proxmox, upid, display=Display.END):
         self.upid = upid
@@ -57,6 +68,9 @@ class TaskWatch:
         self._deadline = None
         # Since when the node of the task doesn't answer, None while it does
         self._failing_since = None
+        # An API error was logged while waiting for an HA step
+        self._ha_warned = False
+        self._log_failed = False
         self._lastline = 0
         self._shown = False
         self._step = self._poll_task
@@ -106,7 +120,9 @@ class TaskWatch:
 
     def _error(self, error):
         if self._step != self._poll_task:
-            logging.warning("Can't read the state of task %s, trying again: %s", self.current, error)
+            if not self._ha_warned:
+                self._ha_warned = True
+                logging.warning("Can't read the state of task %s, trying again: %s", self.current, error)
             if time.monotonic() >= self._deadline:
                 self._expired()
             return
@@ -120,10 +136,13 @@ class TaskWatch:
         except NODE_ERRORS as e:
             logging.debug("Can't read the cluster status: %s", e)
         node = Tasks.decode_upid(self.current)["node"]
-        if not self._proxmox.is_node_online(node) or now - self._failing_since >= TASK_ERROR_TIMEOUT:
-            if self.task is None:
+        offline = not self._proxmox.is_node_online(node)
+        if offline or now - self._failing_since >= TASK_ERROR_TIMEOUT:
+            if self.task is None or self.task.upid != self.current:
                 self.task = PVETask(self._proxmox.api, self.current, summary={})
-            self.task.runningstatus = TaskRunningStatus.UNKNOWN
+            # A node that answers an error all along lost the status of the task
+            unknown = offline or node_unreachable(error)
+            self.task.runningstatus = TaskRunningStatus.UNKNOWN if unknown else TaskRunningStatus.VANISHED
             self._task_ended()
 
     def _show_progress(self):
@@ -142,9 +161,16 @@ class TaskWatch:
             self.dots = True
 
     def _print_log(self):
-        if self.task.unknown() or self.task.vanished():
+        if self.task.unknown() or self.task.vanished() or self._log_failed:
             return
-        for line in self.task.log(limit=0, start=self._lastline):
+        try:
+            log = self.task.log(limit=0, start=self._lastline)
+        except NODE_ERRORS as e:
+            # Only shown: the status of the task tells its end
+            logging.warning("Can't read the log of task %s, it is not followed anymore: %s", self.task.upid, e)
+            self._log_failed = True
+            return
+        for line in log:
             print(str(line["t"]))
             self._lastline = max(self._lastline, line["n"])
 
@@ -155,6 +181,9 @@ class TaskWatch:
         print_taskstatus(self.task)
         if self.task.unknown():
             logging.error("Lost track of task %s, node %s can't be reached anymore", self.task.upid, self.task.node)
+            self.done = True
+        elif self.task.vanished():
+            logging.error("Lost track of task %s, node %s can't read its status", self.task.upid, self.task.node)
             self.done = True
         elif self.task.type == "hamigrate" and exitstatus_ok(self.task.exitstatus):
             self._deadline = time.monotonic() + HA_MIGRATION_START_TIMEOUT
@@ -203,15 +232,18 @@ def run_tasks(proxmox, items, size, start, end, *, follow=False, ready=None, des
     before the next ones start. With size 1, the status of the task and a dot per poll are printed, or its log with
     follow; above 1, the status of each task once it ended.
 
-    Ctrl-C stops starting tasks and exits 130 within a poll, listing the tasks left running in Proxmox. A second
-    Ctrl-C exits at once.
+    Ctrl-C stops starting tasks and exits 130 within a poll, listing the tasks left running in Proxmox: start(item)
+    checks stop_requested() right before starting its task. A second Ctrl-C exits at once.
     """
+    global _RUNNER  # pylint: disable=global-statement
     runner = _Runner(proxmox, start, end, describe)
     display = Display.LOG if follow else Display.DOTS if size == 1 else Display.END
     previous = signal.signal(signal.SIGINT, runner.handle_interrupt)
+    _RUNNER = runner
     try:
         runner.run(items, size, ready or (lambda _item, _running, _waiting: True), display)
     finally:
+        _RUNNER = None
         signal.signal(signal.SIGINT, previous)
 
 
@@ -248,13 +280,20 @@ class _Runner:
             self._check_interrupted()
             for item, watch in [(item, watch) for item, watch in self.running if watch.done]:
                 self.running.remove((item, watch))
-                # The node of the next task may have gone offline meanwhile, the storages filled
-                self.proxmox.refresh()
+                self._refresh()
                 self.end(item, watch.task)
             if size > 1 and self.running and time.monotonic() >= progress:
                 logging.info("Running: %s", ", ".join(self.describe(item) for item, _ in self.running))
                 progress = time.monotonic() + PROGRESS_INTERVAL
         self._check_interrupted()
+
+    def _refresh(self):
+        """The node of the next task may have gone offline meanwhile, the storages filled: read the cluster again"""
+        try:
+            self.proxmox.refresh()
+        except NODE_ERRORS as e:
+            # The checks of the next tasks use the cluster read last, Proxmox refuses what they miss
+            logging.warning("Can't read the cluster again, its state read last is used: %s", e)
 
     def _start_ready(self, pending, size, ready, display):
         """Start the pending items that may start, until size of them run"""
