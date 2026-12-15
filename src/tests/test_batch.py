@@ -14,7 +14,7 @@ from pvecontrol.actions.storage import _DiskMover, _target_has_room, evacuate as
 from pvecontrol.actions.vm import migrate as vm_migrate
 from pvecontrol.batch import Display, TaskWatch, run_tasks, stop_requested
 from pvecontrol.models.storage import StorageShared
-from tests.fixtures.batch import FakeWatches, batched, interrupt, task_upid
+from tests.fixtures.batch import FakeWatches, batched, interrupt, poll_watch, task_upid
 from tests.test_ha_migration import HaMigrationTestcase, QMIGRATE_ENTRY, UPID_HAMIGRATE, UPID_QMIGRATE
 
 
@@ -226,14 +226,7 @@ class TaskWatchTestcase(HaMigrationTestcase):
         self.output = ""
 
     def _watch(self, upid=UPID_HAMIGRATE, polls=20, display=Display.END):
-        watch = TaskWatch(self.proxmox, upid, display)
-        count = None
-        with contextlib.redirect_stdout(io.StringIO()) as output:
-            for poll in range(1, polls + 1):
-                if watch.poll():
-                    count = poll
-                    break
-        self.output = output.getvalue()
+        watch, count, self.output = poll_watch(self.proxmox, upid, display, polls)
         return watch, count
 
     def _status_calls(self, upid):
@@ -278,7 +271,7 @@ class TaskWatchTestcase(HaMigrationTestcase):
         self.cluster_tasks.assert_not_called()
 
     def test_ha_manager_never_starts_the_migration(self):
-        with patch("pvecontrol.batch.HA_MIGRATION_START_TIMEOUT", 0), self.assertLogs(level="ERROR") as logs:
+        with patch("pvecontrol.batch.HA_TASK_START_TIMEOUT", 0), self.assertLogs(level="ERROR") as logs:
             watch, _ = self._watch()
         assert watch.done and watch.task is None
         assert f"didn't start the migration requested by {UPID_HAMIGRATE}" in "\n".join(logs.output)
@@ -301,7 +294,7 @@ class TaskWatchTestcase(HaMigrationTestcase):
 
     def test_ha_api_error_until_the_ha_timeout(self):
         self.cluster_tasks.side_effect = proxmoxer.core.ResourceException(500, "Internal Server Error", "")
-        with patch("pvecontrol.batch.HA_MIGRATION_START_TIMEOUT", 0), self.assertLogs(level="WARNING") as logs:
+        with patch("pvecontrol.batch.HA_TASK_START_TIMEOUT", 0), self.assertLogs(level="WARNING") as logs:
             watch, _ = self._watch()
         assert watch.done and watch.task is None
         assert f"didn't start the migration requested by {UPID_HAMIGRATE}" in "\n".join(logs.output)

@@ -72,8 +72,9 @@ The same selection as `vm migrate`, with the same code (`VmidRangeType`, `_vms_g
 
 ### Output
 
-- **Plan**: one line per VM, `Starting VM 101 (web-1) on pve-1` (`Shutting down`, `Stopping`), then the VMs left out
-  by reason (see below).
+- **Plan**: a warning per VM left out while the VMs are selected, then one line per VM,
+  `Starting VM 101 (web-1) on pve-1` (`Shutting down`, `Stopping`). The VMs left out are listed again by reason at
+  the end, as `vm migrate` does.
 - **Confirmation**: a single one once the plan is printed, a single VM included, skipped by `--force`; declining
   exits 1. Unchanged for a single VM: the 3 commands already asked it.
 - **`--dry-run`** prints the plan and `Dry run, nothing done`, and exits without asking for confirmation, as the 3
@@ -90,15 +91,15 @@ The same selection as `vm migrate`, with the same code (`VmidRangeType`, `_vms_g
 | Command | Selected | Skipped, already in the requested state | Left out |
 |---|---|---|---|
 | `start` | `stopped` (hibernated included) | `running`, `paused`, `prelaunch`, `postmigrate` | |
-| `shutdown` | `running`, `prelaunch` | `stopped` | `paused` |
-| `stop` | `running`, `paused`, `prelaunch` | `stopped` | |
+| `shutdown` | `running`, `prelaunch`, `postmigrate` | `stopped` | `paused`, `suspended` |
+| `stop` | any status but `stopped` | `stopped` | |
 
 The status is the one of `cluster/resources` (`PVEVm.status`).
 
 A VM skipped because it is already in the requested state is not an error (exit 0). Named by its VMID, it gets a
 warning (`VM 101 (web-1) is already running`), as today; selected by a range or a filter, a debug message only, as
 the stopped VMs of `vm migrate`. `start` doesn't resume a paused VM: Proxmox answers `VM 101 already running`
-(checked live), resuming is out of scope.
+(checked live), resuming is out of scope; the warning says `VM 101 (web-1) is already paused, not resumed`.
 
 A paused VM can't be shut down: Proxmox refuses it with an HTTP 500 `VM is paused - cannot shutdown` (checked live).
 `shutdown` leaves it out with a warning that names `vm stop`, and exits 1.
@@ -147,15 +148,24 @@ Checked live on enix-devel-1 (PVE 9.2.34) on 2026-12-15:
 
 So the result of a VM managed by HA is its HA state, not the first LRM task. Once the `hastart` / `hastop` task ended
 OK, `batch.TaskWatch` polls, every 2 s, the HA state of the service and the LRM tasks of the VM in `cluster/tasks`
-(`qmstart`, `qmshutdown`, `qmstop`, `qmigrate`, `qrelocate`, starting at or after the request), and:
+(`qmstart`, `qmshutdown`, `qmstop`, and `qmigrate` for a relocation, starting at or after the request), and:
 
-1. **follows each LRM task** in turn, with the dots or the log as any task, and prints its status when it ends;
+1. **follows each LRM task** in turn, with the dots or the log as any task, and prints its status when it ends. With
+   `--batch 1`, a dot per poll is printed while waiting for the HA manager too, so that the wait isn't silent;
 2. **succeeds** once the HA state is the one requested (`started` for `start`, `stopped` for `shutdown` and `stop`),
    no LRM task of the VM running. A failed LRM task before that (the HA manager tried again) is logged as a warning;
-3. **fails** once the HA state is `error`: `The HA manager couldn't start VM 101 (web-1), it is in the error state`
+3. **fails** once the HA state is `error`: `The HA manager couldn't start vm:101, it is in the error state`
    (`stop` for `shutdown` and `stop`);
-4. **fails** when, for `HA_TASK_START_TIMEOUT` (120 s), no LRM task of the VM runs and its HA state is neither the
-   requested one nor `error`: `The HA manager didn't act on the request UPID`.
+4. **fails** when, for `HA_TASK_START_TIMEOUT` (120 s), no LRM task of the VM runs and its HA state shows neither
+   the result nor that the HA manager took the request: `The HA manager didn't act on the request UPID, the HA state
+   of vm:101 is stopped`. Decided on 2026-12-15, after the review: while the HA state shows the request taken
+   (`starting`, `request_start`, `request_start_balance`, `migrate`, `relocate`, `recovery`, `fence` for a
+   start, `request_stop`, `stopping`
+   for a stop), the timeout doesn't run. The LRM runs at most `max_workers` tasks at once on a node: with a large
+   `--batch`, a task the HA manager took waits for the others, a shutdown up to its `--timeout`.
+
+When the HA state is the one requested, the VM succeeds even if the last task followed failed (the HA manager tried
+again, its task not listed yet): the result is the HA state.
 
 There is no overall timeout while LRM tasks run: a shutdown lasts up to its `--timeout`, a start that the HA manager
 retries and relocates several minutes. Ctrl-C is the way out, as for any task.
@@ -175,9 +185,11 @@ of the cluster in ascending VMID order without argument. The `startup` setting o
 
 ### Interruption
 
-Ctrl-C as in `vm migrate` (`batch.run_tasks()`): the first one stops starting new tasks and waits for those running,
-checked by the start callback right before its API call (`stop_requested()`); a second one exits 130 at once with the
-UPIDs of the tasks still running.
+Ctrl-C as in `vm migrate` (`batch.run_tasks()`, `docs/specs/batch-migrations.md`): the first one starts no new task
+(checked by the start callback right before its API call, `stop_requested()`) and exits 130 after the current poll,
+listing the UPIDs of the tasks still running; a second one exits at once, while an API call hangs. Between 2 tasks of
+the HA manager, the UPID listed is the one of the hastart / hastop request, as `vm migrate` lists the hamigrate request
+before the HA manager started its task.
 
 ### Exit code
 

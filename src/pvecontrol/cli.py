@@ -95,6 +95,16 @@ def check_batch_follow(batch, follow):
         raise click.UsageError("--follow can't be used with --batch above 1")
 
 
+def _waited_tasks_options(func, tasks, batch_help):
+    """--batch, the deprecated --wait and --follow of the commands that wait for each of their tasks"""
+    func = batch_option(tasks, batch_help)(func)
+    func = click.option(
+        "-w", "--wait", is_flag=True, hidden=True, expose_value=False, callback=_deprecated_wait, help="Deprecated"
+    )(func)
+    task = tasks.rstrip("s")
+    return click.option("-f", "--follow", is_flag=True, help=f"Follow the log of each {task}, with --batch 1")(func)
+
+
 def migration_related_command(func):
     func = click.option("--force", is_flag=True, help="Do not ask for confirmation before migrating")(func)
     func = click.option(
@@ -103,16 +113,27 @@ def migration_related_command(func):
         help="Dry run, run the Proxmox migration precheck of each VM but do not execute the migrations",
     )(func)
     func = click.option("--online", is_flag=True, default=False, help="Perform an online migration")(func)
-    func = batch_option(
+    return _waited_tasks_options(
+        func,
         "migrations",
         ". The HA manager runs at most max_workers (datacenter.cfg, 4 by default) tasks at once on a node: a migration "
         "of a VM managed by HA that it doesn't start within 120 s fails",
-    )(func)
-    func = click.option(
-        "-w", "--wait", is_flag=True, hidden=True, expose_value=False, callback=_deprecated_wait, help="Deprecated"
-    )(func)
-    func = click.option("-f", "--follow", is_flag=True, help="Follow the log of each migration, with --batch 1")(func)
-    return func
+    )
+
+
+def power_related_command(action):
+    """The options of vm start, vm shutdown and vm stop, action being start, shutdown or stop"""
+
+    def _add_options(func):
+        func = click.option("--force", is_flag=True, help=f"Do not ask for confirmation before the {action}s")(func)
+        func = click.option("--dry-run", is_flag=True, help=f"Dry run, only show the VMs to {action}")(func)
+        return _waited_tasks_options(
+            func,
+            f"{action}s",
+            ". The HA manager runs at most max_workers (datacenter.cfg, 4 by default) tasks at once on a node",
+        )
+
+    return _add_options
 
 
 def target_option(metavar, help_text):
@@ -127,8 +148,9 @@ node_target_option = target_option(
 )
 
 
-def vm_selection_options(columns):
-    """The options that select the VMs to migrate among those given, shared by node evacuate and vm migrate"""
+def vm_filter_options(columns, action):
+    """--filter and --exclude, which select the VMs to act on among those given, shared by node evacuate, vm migrate,
+    vm start, vm shutdown and vm stop"""
 
     def _add_options(func):
         func = filter_option(
@@ -137,15 +159,23 @@ def vm_selection_options(columns):
             "excludes",
             help_text="Leave out the VMs whose column matches the regex (can be set multiple times)",
         )(func)
-        func = filter_option(
+        return filter_option(
             columns,
             "--filter",
             "filters",
-            help_text="Only migrate the VMs whose column matches the regex, as vm list --filter (can be set multiple "
-            "times)",
+            help_text=f"Only {action} the VMs whose column matches the regex, as vm list --filter (can be set "
+            "multiple times)",
         )(func)
-        func = click.option("--no-skip-stopped", is_flag=True, help="Don't skip VMs that are stopped")(func)
-        return func
+
+    return _add_options
+
+
+def vm_selection_options(columns):
+    """The options that select the VMs to migrate among those given, shared by node evacuate and vm migrate"""
+
+    def _add_options(func):
+        func = vm_filter_options(columns, "migrate")(func)
+        return click.option("--no-skip-stopped", is_flag=True, help="Don't skip VMs that are stopped")(func)
 
     return _add_options
 

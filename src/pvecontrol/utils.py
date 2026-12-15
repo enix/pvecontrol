@@ -222,14 +222,25 @@ def print_taskstatus(task):
     print_output([task], columns)
 
 
-# The HA manager handles a migration request on its next round, every 10 s
-HA_MIGRATION_START_TIMEOUT = 120
+# The HA manager handles a request (migration, start, stop) on its next round, every 10 s
+HA_TASK_START_TIMEOUT = 120
 HA_MIGRATION_SETTLE_TIMEOUT = 60
+
+# The HA state a hastart / hastop request ends in, and the tasks the HA manager runs for it: it may start a VM again,
+# or relocate it to another node, when a start fails
+HA_POWER_STATES = {"hastart": "started", "hastop": "stopped"}
+HA_POWER_TASK_TYPES = {"qmstart", "qmshutdown", "qmstop", "qmigrate"}
+# The HA states that tell the HA manager took a hastart / hastop request and is carrying it out: no timeout applies
+# then, its task may wait for the tasks running on the node
+HA_POWER_PENDING_STATES = {
+    "hastart": {"starting", "request_start", "request_start_balance", "migrate", "relocate", "recovery", "fence"},
+    "hastop": {"request_stop", "stopping"},
+}
 
 
 def _ha_migration_upid(proxmox, upid):
     """Return the qmigrate task the HA manager runs for a hamigrate request, or None if it doesn't start one"""
-    deadline = time.monotonic() + HA_MIGRATION_START_TIMEOUT
+    deadline = time.monotonic() + HA_TASK_START_TIMEOUT
     while time.monotonic() < deadline:
         ha_upid = find_ha_migration_upid(proxmox, upid)
         if ha_upid:
@@ -247,10 +258,26 @@ def find_ha_migration_upid(proxmox, upid):
     return None
 
 
+def find_ha_tasks(proxmox, upid, types):
+    """The tasks of the given types the HA manager started for the VM of the request upid since it, in start order"""
+    request = Tasks.decode_upid(upid)
+    tasks = [
+        task
+        for task in proxmox.api.cluster.tasks.get()
+        if task["type"] in types and task.get("id") == request["id"] and task["starttime"] >= request["starttime"]
+    ]
+    return [task["upid"] for task in sorted(tasks, key=lambda task: (task["starttime"], task["upid"]))]
+
+
+def ha_service_state(proxmox, sid):
+    """The state of the service sid in the HA manager, None when it doesn't list it"""
+    services = [entry for entry in proxmox.api.cluster.ha.status.current.get() if entry.get("sid") == sid]
+    return services[0].get("state") if services else None
+
+
 def ha_migrating(proxmox, sid):
     """Tell whether the HA manager still reports the service sid in the migrate state"""
-    services = [entry for entry in proxmox.api.cluster.ha.status.current.get() if entry.get("sid") == sid]
-    return bool(services) and services[0].get("state") == "migrate"
+    return ha_service_state(proxmox, sid) == "migrate"
 
 
 def _follow_ha_migration(proxmox, task, follow, wait, exit_if_lost):

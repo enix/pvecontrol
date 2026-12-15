@@ -12,11 +12,16 @@ from proxmoxer.tools import Tasks
 from pvecontrol.models.task import PVETask, TaskRunningStatus
 from pvecontrol.utils import (
     HA_MIGRATION_SETTLE_TIMEOUT,
-    HA_MIGRATION_START_TIMEOUT,
+    HA_POWER_PENDING_STATES,
+    HA_POWER_STATES,
+    HA_POWER_TASK_TYPES,
+    HA_TASK_START_TIMEOUT,
     NODE_ERRORS,
     exitstatus_ok,
     find_ha_migration_upid,
+    find_ha_tasks,
     ha_migrating,
+    ha_service_state,
     node_unreachable,
     print_taskstatus,
 )
@@ -46,7 +51,9 @@ class Display(Enum):
 
 class TaskWatch:
     """Wait for the end of a task: poll() reads its state once. A hamigrate request is followed by the qmigrate task
-    the HA manager runs, then by the end of the migrate state of the VM, as print_task() does.
+    the HA manager runs, then by the end of the migrate state of the VM, as print_task() does. A hastart / hastop
+    request is followed by every task the HA manager runs for it (it may try again, relocate the VM), until the HA
+    state of the VM is the one requested, or error.
 
     An API error is retried on the next poll: the HA timeouts still apply, and a task whose node is not online
     anymore, or didn't answer for TASK_ERROR_TIMEOUT, is lost (UNKNOWN). A node that answers an error for as long
@@ -68,6 +75,14 @@ class TaskWatch:
         self._deadline = None
         # Since when the node of the task doesn't answer, None while it does
         self._failing_since = None
+        # The HA state a hastart / hastop request waits for, None for any other task
+        self._power_state = None
+        # The tasks the HA manager ran for a hastart / hastop request, followed already
+        self._followed = set()
+        # The HA state of the VM read last while waiting for a hastart / hastop request
+        self._ha_state = None
+        # The hastart / hastop request once it ended OK
+        self._request = None
         # An API error was logged while waiting for an HA step
         self._ha_warned = False
         self._log_failed = False
@@ -85,9 +100,13 @@ class TaskWatch:
 
     def running_upid(self):
         """The task still running in Proxmox, None once its wait is over: the qmigrate task of an HA migration once
-        the HA manager started it, the hamigrate request before"""
+        the HA manager started it, the hamigrate request before, a hastart / hastop request between the tasks the HA
+        manager runs for it"""
         if self.done or self._step == self._poll_ha_settled:
             return None
+        if self._step == self._poll_ha_power:
+            # Between 2 tasks of the HA manager: the request is still handled
+            return self.upid
         if self._step == self._poll_ha_start:
             try:
                 return find_ha_migration_upid(self._proxmox, self.upid) or self.upid
@@ -105,6 +124,7 @@ class TaskWatch:
                 # Every call proxied to a node that is not online fails or hangs: cluster/tasks tells what it knows
                 self.task = self._proxmox.get_task(self.current)
                 if self.task is None:
+                    self._end_dots()
                     logging.error("Task %s not found", self.current)
                     self.done = True
                     return
@@ -122,7 +142,8 @@ class TaskWatch:
         if self._step != self._poll_task:
             if not self._ha_warned:
                 self._ha_warned = True
-                logging.warning("Can't read the state of task %s, trying again: %s", self.current, error)
+                # The request the HA manager handles: the task followed last, if any, has ended
+                logging.warning("Can't read the state of task %s, trying again: %s", self.upid, error)
             if time.monotonic() >= self._deadline:
                 self._expired()
             return
@@ -151,6 +172,8 @@ class TaskWatch:
         if not self._shown:
             self._shown = True
             if self.task.running():
+                # The dots of the wait for the HA manager
+                self._end_dots()
                 print_taskstatus(self.task)
                 if self._display == Display.LOG:
                     print("log output, follow mode")
@@ -174,10 +197,14 @@ class TaskWatch:
             print(str(line["t"]))
             self._lastline = max(self._lastline, line["n"])
 
-    def _task_ended(self):
+    def _end_dots(self):
+        """End the line of the dots of the wait"""
         if self.dots:
             print("")
             self.dots = False
+
+    def _task_ended(self):
+        self._end_dots()
         print_taskstatus(self.task)
         if self.task.unknown():
             logging.error("Lost track of task %s, node %s can't be reached anymore", self.task.upid, self.task.node)
@@ -185,8 +212,22 @@ class TaskWatch:
         elif self.task.vanished():
             logging.error("Lost track of task %s, node %s can't read its status", self.task.upid, self.task.node)
             self.done = True
+        elif self._power_state:
+            # A task the HA manager ran for a hastart / hastop request: its HA state tells whether it tries again
+            if self.task.failed():
+                logging.warning(
+                    "Task %s failed: %s, waiting for the HA manager, which may try again",
+                    self.task.upid,
+                    self.task.exitstatus,
+                )
+            self._wait_ha_power()
+        elif self.task.type in HA_POWER_STATES and exitstatus_ok(self.task.exitstatus):
+            self._power_state = HA_POWER_STATES[self.task.type]
+            self._request = self.task
+            self._sid = f"vm:{Tasks.decode_upid(self.upid)['id']}"
+            self._wait_ha_power()
         elif self.task.type == "hamigrate" and exitstatus_ok(self.task.exitstatus):
-            self._deadline = time.monotonic() + HA_MIGRATION_START_TIMEOUT
+            self._deadline = time.monotonic() + HA_TASK_START_TIMEOUT
             self._step = self._poll_ha_start
         elif self._sid:
             self._deadline = time.monotonic() + HA_MIGRATION_SETTLE_TIMEOUT
@@ -205,6 +246,48 @@ class TaskWatch:
         elif time.monotonic() >= self._deadline:
             self._expired()
 
+    def _wait_ha_power(self):
+        self._deadline = time.monotonic() + HA_TASK_START_TIMEOUT
+        # The state of an earlier round, and its read errors, tell nothing about this one
+        self._ha_state = None
+        self._ha_warned = False
+        self._step = self._poll_ha_power
+
+    def _poll_ha_power(self):
+        # The next task the HA manager ran for the request, then its HA state once no task is left to follow
+        started = [
+            upid for upid in find_ha_tasks(self._proxmox, self.upid, HA_POWER_TASK_TYPES) if upid not in self._followed
+        ]
+        if started:
+            self._followed.add(started[0])
+            self._end_dots()
+            logging.info("Following the task run by the HA manager: %s", started[0])
+            self.current = started[0]
+            self._deadline = None
+            self._step = self._poll_task
+            return
+        if self._display == Display.DOTS:
+            print(".", end="", flush=True)
+            self.dots = True
+        state = self._ha_state = ha_service_state(self._proxmox, self._sid)
+        if state in (self._power_state, "error"):
+            self._end_dots()
+        if state == self._power_state:
+            # The HA state tells the result: a task that failed before was tried again
+            if self.task.failed():
+                self.task = self._request
+            self.done = True
+        elif state == "error":
+            action = "start" if self._power_state == "started" else "stop"
+            logging.error("The HA manager couldn't %s %s, it is in the error state", action, self._sid)
+            self.task = None
+            self.done = True
+        elif state in HA_POWER_PENDING_STATES[self._request.type]:
+            # The HA manager took the request: its task may wait for others, max_workers at once on a node
+            self._deadline = time.monotonic() + HA_TASK_START_TIMEOUT
+        elif time.monotonic() >= self._deadline:
+            self._expired()
+
     def _poll_ha_settled(self):
         # The HA manager records the end of a migration on its next round only, and ignores new requests until then
         if not ha_migrating(self._proxmox, self._sid):
@@ -214,8 +297,17 @@ class TaskWatch:
 
     def _expired(self):
         """The HA step waited for didn't come in time"""
+        self._end_dots()
         if self._step == self._poll_ha_start:
             logging.error("The HA manager didn't start the migration requested by %s", self.upid)
+            self.task = None
+        elif self._step == self._poll_ha_power:
+            logging.error(
+                "The HA manager didn't act on the request %s, the HA state of %s is %s",
+                self.upid,
+                self._sid,
+                self._ha_state or "unknown",
+            )
             self.task = None
         else:
             logging.warning("The HA manager still reports %s as migrating", self._sid)

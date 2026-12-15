@@ -97,7 +97,7 @@ class HaMigrationTestcase(unittest.TestCase):
         self.cluster_tasks.assert_not_called()
 
     def test_ha_manager_never_starts_the_migration(self):
-        with patch("pvecontrol.utils.HA_MIGRATION_START_TIMEOUT", 0), self.assertLogs(level="ERROR") as logs:
+        with patch("pvecontrol.utils.HA_TASK_START_TIMEOUT", 0), self.assertLogs(level="ERROR") as logs:
             with self.assertRaises(SystemExit) as exit_info:
                 self._print_task(wait=True)
         assert exit_info.exception.code == 1
@@ -105,7 +105,7 @@ class HaMigrationTestcase(unittest.TestCase):
 
     def test_ha_manager_never_starts_the_migration_without_exit(self):
         # The migration commands go on with the next VM
-        with patch("pvecontrol.utils.HA_MIGRATION_START_TIMEOUT", 0), self.assertLogs(level="ERROR") as logs:
+        with patch("pvecontrol.utils.HA_TASK_START_TIMEOUT", 0), self.assertLogs(level="ERROR") as logs:
             _, task = self._print_task(wait=True, exit_if_lost=False)
         assert task is None
         assert f"didn't start the migration requested by {UPID_HAMIGRATE}" in "\n".join(logs.output)

@@ -1,10 +1,12 @@
 """A fake batch.TaskWatch, for the tests of the commands that run their tasks through batch.run_tasks()"""
 
 import contextlib
+import io
 import os
 import signal
 from unittest.mock import patch
 
+from pvecontrol.batch import TaskWatch
 from pvecontrol.models.task import PVETask
 
 UPID = "UPID:pve-devel-1:00001234:00005678:6AE38CD2:qmigrate:100:root@pam:"
@@ -79,3 +81,16 @@ def batched(watches, sleep=None):
     """Run the batches with the fake watches, without waiting between the polls: sleep is called instead"""
     with patch("pvecontrol.batch.TaskWatch", watches), patch("pvecontrol.batch.time.sleep", side_effect=sleep):
         yield
+
+
+def poll_watch(proxmox, upid, display, polls):
+    """Poll a real TaskWatch of the task upid until it is done, at most polls times. Return the watch, the number of
+    polls it took (None when it never ended) and what it printed"""
+    watch = TaskWatch(proxmox, upid, display)
+    count = None
+    with contextlib.redirect_stdout(io.StringIO()) as output:
+        for poll in range(1, polls + 1):
+            if watch.poll():
+                count = poll
+                break
+    return watch, count, output.getvalue()

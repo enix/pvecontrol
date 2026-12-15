@@ -6,11 +6,11 @@ from types import SimpleNamespace
 import click
 import proxmoxer.core
 
-from pvecontrol.actions import migration
+from pvecontrol.actions import migration, power
 from pvecontrol.utils import confirm, exit_if_task_failed, print_task
-from pvecontrol.cli import ResourceGroup, VmidRangeType, task_related_command, vm_selection_options
-from pvecontrol.cli import check_batch_follow, migration_related_command, node_target_option
-from pvecontrol.models.vm import PVEVm, VmStatus, COLUMNS
+from pvecontrol.cli import ResourceGroup, VmidRangeType, task_related_command, vm_filter_options, vm_selection_options
+from pvecontrol.cli import check_batch_follow, migration_related_command, node_target_option, power_related_command
+from pvecontrol.models.vm import PVEVm, COLUMNS
 from pvecontrol.models.cluster import PVECluster
 
 
@@ -50,9 +50,9 @@ def migrate(ctx, vmids, target, **options):
     migration.migrate_vms(proxmox, vms, targets, options, "VM(s) not migrated", named)
 
 
-def _vms_given(proxmox, vmids):
+def _vms_given(proxmox, vmids, label="Source VM"):
     """The VMs of the VMIDs and ranges, in the order given, every VM without any. Exit 1 when a VMID given alone
-    doesn't exist"""
+    doesn't exist: "<label> <VMID> not found" is logged"""
     if not vmids:
         return sorted(proxmox.vms, key=lambda vm: vm.vmid)
     vms = {}
@@ -60,7 +60,7 @@ def _vms_given(proxmox, vmids):
         if last is None:
             vm = proxmox.get_vm(first)
             if not vm:
-                logging.error("Source VM %s not found", first)
+                logging.error("%s %s not found", label, first)
                 sys.exit(1)
             vms.setdefault(vm.vmid, vm)
             continue
@@ -150,124 +150,68 @@ def unlock(ctx, vmid, dry_run, force):
 
 
 @root.command()
-@click.argument("vmid", type=int)
-@click.option("--dry-run", is_flag=True, help="Dry run, do not start the VM for real")
-@click.option("--force", is_flag=True, help="Do not ask for confirmation before starting the VM")
-@task_related_command
+@click.argument("vmids", metavar="[VMID|FIRST-LAST]...", nargs=-1, type=VmidRangeType())
+@power_related_command("start")
+@vm_filter_options(COLUMNS, "start")
 @click.pass_context
-def start(ctx, vmid, dry_run, force, follow, wait):
-    """Start a VM"""
+def start(ctx, vmids, **options):
+    """Start VMs
 
-    proxmox = PVECluster.create_from_config(ctx.obj["args"].cluster)
-    vmid = int(vmid)
-
-    vm = proxmox.get_vm(vmid)
-    if not vm:
-        logging.error("VM %s not found", vmid)
-        sys.exit(1)
-    _exit_if_node_offline(proxmox, vm)
-
-    if vm.status == VmStatus.RUNNING:
-        logging.warning("VM %s is already running", vmid)
-        return
-
-    print(f"Starting VM {vm.vmid} ({vm.name})")
-    if dry_run:
-        print("Dry run, skipping start")
-        return
-
-    if not confirm(force):
-        sys.exit(1)
-
-    try:
-        upid = vm.start()
-    except proxmoxer.core.ResourceException as e:
-        logging.error("Error starting VM %s: %s", vmid, e)
-        sys.exit(1)
-    _follow_task(proxmox, upid, follow, wait)
+    The VMs are given by VMID, by inclusive range of VMIDs FIRST-LAST, and by --filter. Each start is waited for, a VM
+    managed by HA until the HA manager started it.
+    """
+    _power(ctx, vmids, power.START, options)
 
 
 @root.command()
-@click.argument("vmid", type=int)
+@click.argument("vmids", metavar="[VMID|FIRST-LAST]...", nargs=-1, type=VmidRangeType())
 @click.option(
     "--timeout",
     type=int,
     metavar="SECONDS",
-    help="Wait at most SECONDS for the shutdown to complete",
+    help="Wait at most SECONDS for each shutdown to complete",
 )
-@click.option("--dry-run", is_flag=True, help="Dry run, do not shutdown the VM for real")
-@click.option("--force", is_flag=True, help="Do not ask for confirmation before shutting down the VM")
-@task_related_command
+@power_related_command("shutdown")
+@vm_filter_options(COLUMNS, "shut down")
 @click.pass_context
-def shutdown(ctx, vmid, timeout, dry_run, force, follow, wait):
-    """Cleanly shutdown a VM"""
+def shutdown(ctx, vmids, **options):
+    """Cleanly shutdown VMs
 
-    proxmox = PVECluster.create_from_config(ctx.obj["args"].cluster)
-    vmid = int(vmid)
-
-    vm = proxmox.get_vm(vmid)
-    if not vm:
-        logging.error("VM %s not found", vmid)
-        sys.exit(1)
-    _exit_if_node_offline(proxmox, vm)
-
-    if vm.status == VmStatus.STOPPED:
-        logging.warning("VM %s is already stopped", vmid)
-        return
-
-    print(f"Shutting down VM {vm.vmid} ({vm.name})")
-    if dry_run:
-        print("Dry run, skipping shutdown")
-        return
-
-    if not confirm(force):
-        sys.exit(1)
-
-    try:
-        upid = vm.shutdown(timeout=timeout)
-    except proxmoxer.core.ResourceException as e:
-        logging.error("Error shutting down VM %s: %s", vmid, e)
-        sys.exit(1)
-    _follow_task(proxmox, upid, follow, wait)
+    The VMs are given by VMID, by inclusive range of VMIDs FIRST-LAST, and by --filter. Each shutdown is waited for, a
+    VM managed by HA until the HA manager stopped it.
+    """
+    _power(ctx, vmids, power.SHUTDOWN, options)
 
 
 @root.command()
-@click.argument("vmid", type=int)
-@click.option("--overrule-shutdown", is_flag=True, help="Override any in-progress shutdown task")
-@click.option("--dry-run", is_flag=True, help="Dry run, do not stop the VM for real")
-@click.option("--force", is_flag=True, help="Do not ask for confirmation before stopping the VM")
-@task_related_command
+@click.argument("vmids", metavar="[VMID|FIRST-LAST]...", nargs=-1, type=VmidRangeType())
+@click.option(
+    "--overrule-shutdown",
+    is_flag=True,
+    help="Override any in-progress shutdown task, except for the VMs managed by HA, for which Proxmox refuses it",
+)
+@power_related_command("stop")
+@vm_filter_options(COLUMNS, "stop")
 @click.pass_context
-def stop(ctx, vmid, overrule_shutdown, dry_run, force, follow, wait):
-    """Stop a VM"""
+def stop(ctx, vmids, **options):
+    """Stop VMs
+
+    The VMs are given by VMID, by inclusive range of VMIDs FIRST-LAST, and by --filter. Each stop is waited for, a VM
+    managed by HA until the HA manager stopped it.
+    """
+    _power(ctx, vmids, power.STOP, options)
+
+
+def _power(ctx, vmids, action, options):
+    options = SimpleNamespace(**({"timeout": None, "overrule_shutdown": False} | options))
+    if not vmids and not options.filters:
+        raise click.UsageError(f"Give the VMs to {action.name}: VMIDs, ranges of VMIDs or --filter")
+    check_batch_follow(options.batch, options.follow)
 
     proxmox = PVECluster.create_from_config(ctx.obj["args"].cluster)
-    vmid = int(vmid)
-
-    vm = proxmox.get_vm(vmid)
-    if not vm:
-        logging.error("VM %s not found", vmid)
-        sys.exit(1)
-    _exit_if_node_offline(proxmox, vm)
-
-    if vm.status == VmStatus.STOPPED:
-        logging.warning("VM %s is already stopped", vmid)
-        return
-
-    print(f"Stopping VM {vm.vmid} ({vm.name})")
-    if dry_run:
-        print("Dry run, skipping stop")
-        return
-
-    if not confirm(force):
-        sys.exit(1)
-
-    try:
-        upid = vm.stop(overrule_shutdown=overrule_shutdown)
-    except proxmoxer.core.ResourceException as e:
-        logging.error("Error stopping VM %s: %s", vmid, e)
-        sys.exit(1)
-    _follow_task(proxmox, upid, follow, wait)
+    vms = _vms_given(proxmox, vmids, "VM")
+    named = {first for first, last in vmids if last is None}
+    power.power_vms(proxmox, vms, action, options, named)
 
 
 def _exit_if_node_offline(proxmox, vm):

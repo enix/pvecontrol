@@ -2,8 +2,6 @@ import logging
 
 from unittest.mock import MagicMock, patch
 
-import proxmoxer.core
-
 from click.testing import CliRunner
 
 from pvecontrol import pvecontrol
@@ -70,15 +68,6 @@ class PVEVmErrorsTestcase(PVEControlTestcase):
                 assert not api.mock_calls
                 mock_print_task.assert_not_called()
 
-    def test_failed_task_exits_in_error_when_waited_for(self):
-        for option in ["--wait", "--follow"]:
-            for args in [["vm", "start", "105"], ["vm", "shutdown", "100"], ["vm", "stop", "100"]]:
-                with self.subTest(args=args, option=option):
-                    self._mock_api(int(args[2]))
-                    result, errors, _ = self._run([*args, "--force", option], task=fake_task("start failed"))
-                    assert result.exit_code == 1
-                    assert errors == [f"Task {UPID} failed: start failed"]
-
     def test_failed_restore_exits_in_error_when_waited_for(self):
         with patch.object(PVEVm, "create", return_value=UPID):
             result, errors, _ = self._run(
@@ -87,44 +76,6 @@ class PVEVmErrorsTestcase(PVEControlTestcase):
             )
         assert result.exit_code == 1
         assert errors == [f"Task {UPID} failed: restore failed"]
-
-    def test_task_result_ignored_without_wait(self):
-        # The task is usually still running, and nobody asked to wait for its result anyway
-        for exitstatus in [None, "start failed"]:
-            with self.subTest(exitstatus=exitstatus):
-                self._mock_api(105)
-                result, errors, _ = self._run(["vm", "start", "105", "--force"], task=fake_task(exitstatus))
-                assert result.exit_code == 0
-                assert not errors
-
-    def test_successful_task_waited_for(self):
-        for exitstatus in ["OK", "WARNINGS: 1"]:
-            self._mock_api(105)
-            result, errors, _ = self._run(["vm", "start", "105", "--force", "--wait"], task=fake_task(exitstatus))
-            assert result.exit_code == 0, exitstatus
-            assert not errors, exitstatus
-
-    def test_api_errors_are_logged(self):
-        cases = [
-            (["vm", "start", "105", "--force"], "status.start.post", "Error starting VM 105"),
-            (["vm", "shutdown", "100", "--force"], "status.shutdown.post", "Error shutting down VM 100"),
-            (["vm", "stop", "100", "--force"], "status.stop.post", "Error stopping VM 100"),
-        ]
-        for args, call, message in cases:
-            with self.subTest(args=args, call=call):
-                api = self._mock_api(int(args[2]))
-                api.migrate.get.return_value = {"local_disks": []}
-                api.status.current.get.return_value = {"status": "running"}
-                endpoint = api
-                for attribute in call.split("."):
-                    endpoint = getattr(endpoint, attribute)
-                endpoint.side_effect = proxmoxer.core.ResourceException(500, "Internal Server Error", "boom")
-                result, errors, mock_print_task = self._run(args)
-                assert result.exit_code == 1
-                assert len(errors) == 1
-                assert errors[0].startswith(message)
-                assert "boom" in errors[0]
-                mock_print_task.assert_not_called()
 
     def test_task_get_failed_task(self):
         for options, exit_code in [([], 0), (["--wait"], 1), (["--follow"], 1)]:
