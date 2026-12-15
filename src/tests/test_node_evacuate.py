@@ -1,3 +1,4 @@
+import copy
 import re
 
 from types import SimpleNamespace
@@ -15,7 +16,7 @@ from pvecontrol.models.task import PVETask
 from pvecontrol.models.vm import PVEVm
 from tests.fixtures.api import fake_ha_manager_status, fake_vm
 from tests.fixtures.batch import FakeWatches, batched
-from tests.testcase import PVEMigrationTestcase, fake_current_lock
+from tests.testcase import PVEMigrationTestcase, after_the_first_refresh, fake_current_lock
 
 MAINTENANCE_URL = re.compile(r"https://host:8006/api2/json/nodes/[^/]+/maintenance")
 UPID = "UPID:pve-devel-1:00001234:00005678:6AE38CD2:qmigrate:100:root@pam:"
@@ -53,6 +54,9 @@ class EvacuateBaseTestcase(PVEMigrationTestcase):
         # The HA state of the targets is read lazily, while the api is mocked
         _ = self.cluster.node_ha_states
 
+    # Set by _evacuate(): the node each VM was migrated from, by vmid
+    sources = None
+
     # pylint: disable-next=too-many-arguments
     def _evacuate(
         self,
@@ -81,6 +85,8 @@ class EvacuateBaseTestcase(PVEMigrationTestcase):
             result = CliRunner().invoke(
                 evacuate, args, obj={"args": SimpleNamespace(cluster="test")}, input=f"{confirmation}\n"
             )
+        # The node each VM was migrated from, by vmid
+        self.sources = {call.args[0].vmid: call.args[0].node for call in migrate.call_args_list}
         # The target, online and dry run of each migration, by vmid
         calls = {
             call.args[0].vmid: (*call.args[1:], call.kwargs.get("dry_run", False)) for call in migrate.call_args_list
@@ -285,13 +291,32 @@ class EvacuateLockedVmTestcase(EvacuateBaseTestcase):
         # No call reaches the node once it is not online: the VMs left are reported, not tried one after another
         with self.assertLogs("root", level="ERROR") as log:
             result, calls = self._evacuate(
-                ["pve-devel-1", "--online", "--exclude", "vmid", "^106$"], refresh=node_goes_offline
+                ["pve-devel-1", "--online", "--exclude", "vmid", "^106$"],
+                refresh=after_the_first_refresh(node_goes_offline),
             )
         assert result.exit_code == 1
         assert list(calls) == [100]
         assert any("Node pve-devel-1 is not online anymore, its VMs left are not migrated" in msg for msg in log.output)
         assert any("not fully evacuated, the source node went offline before VM(s): 105" in msg for msg in log.output)
         assert not any("Migration failed" in msg for msg in log.output)
+
+    def test_vm_moved_while_waiting(self):
+        # The HA manager, or someone else, moved VM 105 to pve-devel-2 while VM 100 was migrated: it isn't called on
+        # pve-devel-1 anymore
+        def refresh():
+            old = self.cluster.get_vm(105)
+            if old.node == "pve-devel-1":
+                new = copy.copy(old)
+                new.node = "pve-devel-2"
+                self.cluster.find_node("pve-devel-1").vms.remove(old)
+                self.cluster.find_node("pve-devel-2").vms.append(new)
+
+        result, calls = self._evacuate(
+            ["pve-devel-1", "--online", "--exclude", "vmid", "^106$", "-t", "pve-devel-3"], refresh=refresh
+        )
+        assert result.exit_code == 0, result.output
+        assert list(calls) == [100, 105]
+        assert self.sources == {100: "pve-devel-1", 105: "pve-devel-2"}
 
     def test_source_node_goes_offline_during_a_migration(self):
         srcnode = self.cluster.find_node("pve-devel-1")

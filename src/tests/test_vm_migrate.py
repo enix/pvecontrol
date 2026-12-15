@@ -1,3 +1,4 @@
+import copy
 import json
 import logging
 
@@ -16,7 +17,7 @@ from pvecontrol.models.vm import PVEVm
 from tests.fixtures.api import DEFAULT_VM_CONFIG, fake_storage_resource, fake_vm
 from tests.fixtures.batch import FakeWatches, batched, interrupt
 from tests.test_node_evacuate import fake_migrate
-from tests.testcase import PVEMigrationTestcase, fake_current_lock
+from tests.testcase import PVEMigrationTestcase, after_the_first_refresh, fake_current_lock
 
 UPID = "UPID:pve-devel-1:00001234:00005678:6AE38CD2:qmigrate:100:root@pam:"
 GIB = 1073741824
@@ -46,6 +47,17 @@ class VmMigrateBaseTestcase(PVEMigrationTestcase):
 
     # Set by _migrate(): the fake TaskWatch, which records the tasks waited for
     watches = None
+
+    # Set by _migrate(): the node each VM was migrated from, by vmid
+    sources = None
+
+    def _move(self, vmid, nodename):
+        """Move a VM to another node, as a refresh of the cluster sees it: a new object"""
+        old = self.cluster.get_vm(vmid)
+        new = copy.copy(old)
+        new.node = nodename
+        self.cluster.find_node(old.node).vms.remove(old)
+        self.cluster.find_node(nodename).vms.append(new)
 
     # Each option of the run is an argument, they are most of the locals
     # pylint: disable-next=too-many-locals
@@ -77,6 +89,8 @@ class VmMigrateBaseTestcase(PVEMigrationTestcase):
             result = CliRunner().invoke(pvecontrol, ["-c", "name", "vm", "migrate", *args], input=f"{confirmation}\n")
         self.log = [record.getMessage() for record in logs.records if record.levelno >= logging.INFO]
         self.watches = watches
+        # The node each VM was migrated from, by vmid
+        self.sources = {call.args[0].vmid: call.args[0].node for call in migrate.call_args_list}
         calls = {
             call.args[0].vmid: (*call.args[1:], call.kwargs.get("dry_run", False)) for call in migrate.call_args_list
         }
@@ -326,7 +340,9 @@ class VmMigrateExecutionTestcase(VmMigrateBaseTestcase):
             self.cluster.find_node("pve-devel-1").status = NodeStatus.OFFLINE
 
         # The VMs of the other nodes go on
-        result, calls = self._migrate(["100", "101", "102", "-t", "pve-devel-3", "--online"], refresh=node_goes_offline)
+        result, calls = self._migrate(
+            ["100", "101", "102", "-t", "pve-devel-3", "--online"], refresh=after_the_first_refresh(node_goes_offline)
+        )
         assert result.exit_code == 1
         assert list(calls) == [100, 102]
         assert self._logged("Node pve-devel-1 is not online anymore, its VMs left are not migrated")
@@ -394,7 +410,9 @@ class VmMigrateStorageTestcase(VmMigrateBaseTestcase):
             self._storage_status("pve-devel-3", "local", "unknown")
 
         # The cluster status read again after the first migration tells the storage went unavailable
-        result, calls = self._migrate(["100", "101", "-t", "pve-devel-3", "--online"], refresh=storage_lost)
+        result, calls = self._migrate(
+            ["100", "101", "-t", "pve-devel-3", "--online"], refresh=after_the_first_refresh(storage_lost)
+        )
         assert result.exit_code == 1
         assert list(calls) == [100]
         assert self._logged(
@@ -560,7 +578,8 @@ class VmMigrateBatchTestcase(VmMigrateBaseTestcase):
 
         # VM 100 and VM 102 run at once, VM 101 is checked once one of them ended
         result, calls = self._migrate(
-            ["100", "102", "101", "-t", "pve-devel-3", "--online", "--batch", "2"], refresh=node_goes_offline
+            ["100", "102", "101", "-t", "pve-devel-3", "--online", "--batch", "2"],
+            refresh=after_the_first_refresh(node_goes_offline),
         )
         assert result.exit_code == 1
         assert list(calls) == [100, 102]
@@ -608,3 +627,56 @@ class VmMigrateBatchTestcase(VmMigrateBaseTestcase):
         assert result.exit_code == 0, result.output
         assert list(calls) == [100]
         assert self._logged("--wait is the default, the option is deprecated and will be removed")
+
+
+class VmMigrateMovedTestcase(VmMigrateBaseTestcase):
+    """A VM moved, or deleted, while the migrations before it ran: the plan holds the VM read at the start"""
+
+    def test_vm_moved_while_waiting(self):
+        # VM 101 moved to pve-devel-2 while VM 100 was migrated, then pve-devel-1 went offline: it is migrated from
+        # pve-devel-2
+        def refresh():
+            if self.cluster.get_vm(101).node == "pve-devel-1":
+                self._move(101, "pve-devel-2")
+                self.cluster.find_node("pve-devel-1").status = NodeStatus.OFFLINE
+
+        result, calls = self._migrate(
+            ["100", "101", "-t", "pve-devel-3", "--online"], refresh=after_the_first_refresh(refresh)
+        )
+        assert result.exit_code == 0, self.log
+        assert list(calls) == [100, 101]
+        assert self.sources == {100: "pve-devel-1", 101: "pve-devel-2"}
+        assert self._logged("VM 101 (vm-101) moved from pve-devel-1 to pve-devel-2 since the plan was made")
+        assert "Migrate VM: 101 / vm-101 from pve-devel-2 to pve-devel-3" in result.stdout
+
+    def test_vm_moved_to_its_target(self):
+        def refresh():
+            if self.cluster.get_vm(101).node == "pve-devel-1":
+                self._move(101, "pve-devel-3")
+
+        result, calls = self._migrate(["100", "101", "-t", "pve-devel-3", "--online"], refresh=refresh)
+        assert result.exit_code == 0, self.log
+        assert list(calls) == [100]
+        assert self._logged("VM 101 (vm-101) is already on node pve-devel-3, skipping")
+
+    def test_vm_gone_while_waiting(self):
+        def refresh():
+            vm = self.cluster.get_vm(101)
+            if vm:
+                self.cluster.find_node(vm.node).vms.remove(vm)
+
+        result, calls = self._migrate(["100", "101", "-t", "pve-devel-3", "--online"], refresh=refresh)
+        assert result.exit_code == 1
+        assert list(calls) == [100]
+        assert self._logged("VM 101 (vm-101) is not in the cluster anymore, skipping")
+        assert self._logged("VM(s) not migrated, VM(s) not in the cluster anymore: 101")
+
+    def test_first_vm_moved_during_the_confirmation(self):
+        # The cluster is read again before the first migration: the confirmation may wait long
+        def refresh():
+            if self.cluster.get_vm(101).node == "pve-devel-1":
+                self._move(101, "pve-devel-2")
+
+        result, calls = self._migrate(["101", "-t", "pve-devel-3", "--online"], refresh=refresh)
+        assert result.exit_code == 0, self.log
+        assert self.sources == {101: "pve-devel-2"}

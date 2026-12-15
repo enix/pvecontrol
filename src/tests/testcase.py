@@ -27,6 +27,19 @@ def fake_current_lock(locks=None):
     return current_lock
 
 
+def after_the_first_refresh(effect):
+    """A side effect of PVECluster.refresh() acting from its second call: the migrations read the cluster again once
+    confirmed, before the first one, then after each one"""
+    calls = []
+
+    def refresh():
+        calls.append(True)
+        if len(calls) > 1:
+            effect()
+
+    return refresh
+
+
 class PVEEmptyClusterTestcase(unittest.TestCase):
     """mock_auth + base routes only. Cluster is built with no nodes / vms / etc."""
 
