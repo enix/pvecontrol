@@ -241,6 +241,8 @@ class _Runner:
         """Exit 130, listing the tasks still running in Proxmox"""
         upids = [self._running_upid(watch.current) for _, watch in self.running if not watch.done]
         if self.upid:
+            # The dots of print_task() waiting for the task end no line
+            print("")
             upids.append(self._running_upid(self.upid))
         if upids:
             logging.error(
