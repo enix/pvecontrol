@@ -698,6 +698,21 @@ class VmMigrateMovedTestcase(VmMigrateBaseTestcase):
         assert self._logged("Running: VM 101 (pve-devel-1 -> pve-devel-3)")
         assert not self._logged("Running: VM 101 (pve-devel-3")
 
+    def test_progress_shows_the_node_a_moved_vm_is_migrated_from(self):
+        # VM 101 moved during the confirmation: the progress line shows the node it is migrated from
+        def refresh():
+            if self.cluster.get_vm(101).node == "pve-devel-1":
+                self._move(101, "pve-devel-2")
+
+        with patch("pvecontrol.batch.PROGRESS_INTERVAL", 0):
+            result, _ = self._migrate(
+                ["100", "101", "-t", "pve-devel-3", "--online", "--batch", "2"],
+                refresh=refresh,
+                watches=FakeWatches(polls={0: 3, 1: 3}),
+            )
+        assert result.exit_code == 0, self.log
+        assert self._logged("Running: VM 100 (pve-devel-1 -> pve-devel-3), VM 101 (pve-devel-2 -> pve-devel-3)")
+
     def test_vm_moved_to_a_node_not_online(self):
         # No "migrated from" warning for a node that is not online: the VM is reported as such
         def refresh():
