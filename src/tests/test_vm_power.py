@@ -1,3 +1,4 @@
+import copy
 import logging
 
 from unittest.mock import patch
@@ -50,8 +51,11 @@ class VmPowerTestcase(PVEControlTestcase):
         command = args[0]
         calls = {}
 
+        self.called_on = {}
+
         def call(vm, **kwargs):
             calls[vm.vmid] = kwargs
+            self.called_on[vm.vmid] = vm.node
             if vm.vmid in (errors or {}):
                 raise proxmoxer.core.ResourceException(500, "Internal Server Error", errors[vm.vmid])
             return UPID
@@ -304,3 +308,36 @@ class VmPowerExecutionTestcase(VmPowerTestcase):
         assert self._logged(
             f"these tasks still run in Proxmox (follow them with task get UPID --follow): {UPID}, {UPID}"
         )
+
+    def _move(self, vmid, nodename):
+        """Move a VM to another node, as a refresh of the cluster sees it: a new object"""
+        old = self.cluster.get_vm(vmid)
+        new = copy.copy(old)
+        new.node = nodename
+        self.cluster.find_node(old.node).vms.remove(old)
+        self.cluster.find_node(nodename).vms.append(new)
+
+    def test_vm_moved_while_waiting(self):
+        # VM 101 moved to pve-devel-2 while VM 100 was stopped, then pve-devel-1 went offline: it is stopped there
+        def refresh():
+            if self.cluster.get_vm(101).node == "pve-devel-1":
+                self._move(101, "pve-devel-2")
+                self.cluster.find_node("pve-devel-1").status = NodeStatus.OFFLINE
+
+        result, calls = self._power(["stop", "100", "101"], refresh=refresh)
+        assert result.exit_code == 0, self.log
+        assert list(calls) == [100, 101]
+        assert self.called_on == {100: "pve-devel-1", 101: "pve-devel-2"}
+        assert "Stop VM: 101 / vm-101 on pve-devel-2" in result.stdout
+
+    def test_vm_gone_while_waiting(self):
+        def refresh():
+            vm = self.cluster.get_vm(101)
+            if vm:
+                self.cluster.find_node(vm.node).vms.remove(vm)
+
+        result, calls = self._power(["stop", "100", "101"], refresh=refresh)
+        assert result.exit_code == 1
+        assert list(calls) == [100]
+        assert self._logged("VM 101 (vm-101) is not in the cluster anymore, skipping")
+        assert self._logged("VM(s) not stopped, VM(s) not in the cluster anymore: 101")

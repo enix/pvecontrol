@@ -264,3 +264,15 @@ class HaPowerTestcase(unittest.TestCase):
             self._watch(display=Display.DOTS)
         log = events.index("log")
         assert events[log - 2 : log] == [".", ""]
+
+    def test_log_of_the_next_task_after_a_log_error(self):
+        # The log of the first start can't be read: the log of the start tried again is still printed
+        self.endpoints[UPID_QMSTART_FAILED].log.get.side_effect = proxmoxer.core.ResourceException(
+            500, "Internal Server Error", "log"
+        )
+        self.endpoints[UPID_QMSTART].log.get.return_value = [{"n": 1, "t": "started again"}]
+        self.cluster_tasks.return_value = [QMSTART_FAILED, QMSTART]
+        self.ha_status.side_effect = [[ha_service("started")]]
+        with self.assertLogs(level="WARNING"):
+            self._watch(display=Display.LOG)
+        assert "started again" in self.output

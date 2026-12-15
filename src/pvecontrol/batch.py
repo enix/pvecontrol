@@ -118,6 +118,8 @@ class TaskWatch:
         if self.task is None or self.task.upid != self.current:
             self._shown = False
             self._lastline = 0
+            # The next task the HA manager runs for a request: its log may be read
+            self._log_failed = False
             if self._proxmox.is_node_online(Tasks.decode_upid(self.current)["node"]):
                 self.task = PVETask(self._proxmox.api, self.current, summary={})
             else:

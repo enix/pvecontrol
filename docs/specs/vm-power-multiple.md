@@ -119,6 +119,12 @@ Each one logged with its reason, and listed again at the end:
 | locked (`backup`, `snapshot`, `migrate`..., `suspended` except for `start`) | selection, then `current_lock()` right before its task |
 | paused (`shutdown` only) | selection |
 | in the HA `error` state | selection |
+| not in the cluster anymore (deleted meanwhile) | before its task |
+
+Decided on 2026-12-15, after the Greptile review: right before its task, each VM is read again by its VMID from the
+cluster read after the previous task, and that object is checked and called. The HA manager, or someone else, may
+have moved it to another node while the VMs before it ran: the node and the lock read last are the ones of its new
+node.
 
 Proxmox refuses to start or stop a locked VM. A refused call (`ResourceException`) is logged as failed and the next
 VM goes on.

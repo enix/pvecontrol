@@ -18,6 +18,7 @@ LEFT_REASONS = {
     "paused": "paused VM(s), use vm stop",
     "ha_error": "VM(s) in the HA error state, set them to disabled first",
     "went_offline": "the node went offline before VM(s)",
+    "gone": "VM(s) not in the cluster anymore",
 }
 
 # A hibernated VM is stopped with this lock: starting it resumes it
@@ -147,9 +148,14 @@ def _run(proxmox, plan, action, options, left):
     failed = []
     offline = set()
 
-    def start(vm):
-        # The cluster status is read again after each task. Every API call proxied to a node that is not online fails
-        # or hangs until the timeout
+    def start(planned):
+        # The cluster is read again after each task: the HA manager or someone else may have moved the VM meanwhile
+        vm = proxmox.get_vm(planned.vmid)
+        if vm is None:
+            logging.warning("VM %s (%s) is not in the cluster anymore, skipping", planned.vmid, planned.name)
+            left["gone"].append(planned)
+            return None
+        # Every API call proxied to a node that is not online fails or hangs until the timeout
         if not proxmox.is_node_online(vm.node):
             if vm.node not in offline:
                 logging.error("Node %s is not online anymore, its VMs left are not %s", vm.node, action.done)
