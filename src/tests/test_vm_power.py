@@ -40,6 +40,8 @@ class VmPowerTestcase(PVEControlTestcase):
     log = ()
     # Set by _power(): the fake TaskWatch, which records the tasks waited for
     watches = None
+    # Set by _power(): the node each VM was called on, by vmid
+    called_on = None
 
     # pylint: disable-next=too-many-arguments
     def _power(
