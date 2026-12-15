@@ -301,8 +301,7 @@ class EvacuateLockedVmTestcase(EvacuateBaseTestcase):
         assert not any("Migration failed" in msg for msg in log.output)
 
     def test_vm_moved_while_waiting(self):
-        # The HA manager, or someone else, moved VM 105 to pve-devel-2 while VM 100 was migrated: it isn't called on
-        # pve-devel-1 anymore
+        # The HA manager, or someone else, moved VM 105 to pve-devel-2 while VM 100 was migrated
         def refresh():
             old = self.cluster.get_vm(105)
             if old.node == "pve-devel-1":
@@ -311,12 +310,50 @@ class EvacuateLockedVmTestcase(EvacuateBaseTestcase):
                 self.cluster.find_node("pve-devel-1").vms.remove(old)
                 self.cluster.find_node("pve-devel-2").vms.append(new)
 
-        result, calls = self._evacuate(
-            ["pve-devel-1", "--online", "--exclude", "vmid", "^106$", "-t", "pve-devel-3"], refresh=refresh
+        with self.assertLogs(level="INFO") as logs:
+            result, calls = self._evacuate(
+                ["pve-devel-1", "--online", "--exclude", "vmid", "^106$", "-t", "pve-devel-3"],
+                refresh=after_the_first_refresh(refresh),
+            )
+        # It left the node: the goal is reached, it is not migrated again, nor an error
+        assert result.exit_code == 0, result.output
+        assert list(calls) == [100]
+        assert "VM 105 (vm-105) left node pve-devel-1 meanwhile, it is on pve-devel-2, skipping" in "\n".join(
+            logs.output
         )
+
+    def test_vm_deleted_while_waiting(self):
+        # A VM deleted meanwhile doesn't occupy the node anymore: not an error
+        def refresh():
+            vm = self.cluster.get_vm(105)
+            if vm:
+                self.cluster.find_node(vm.node).vms.remove(vm)
+
+        with self.assertLogs(level="INFO") as logs:
+            result, calls = self._evacuate(
+                ["pve-devel-1", "--online", "--exclude", "vmid", "^106$", "-t", "pve-devel-3"],
+                refresh=after_the_first_refresh(refresh),
+            )
+        assert result.exit_code == 0, result.output
+        assert list(calls) == [100]
+        assert "VM 105 (vm-105) is not in the cluster anymore, skipping" in "\n".join(logs.output)
+
+    def test_refresh_error_after_the_confirmation(self):
+        # The cluster read last is used, the migrations go on
+        calls_made = []
+
+        def refresh():
+            calls_made.append(True)
+            if len(calls_made) == 1:
+                raise proxmoxer.core.ResourceException(500, "Internal Server Error", "cluster/resources")
+
+        with self.assertLogs(level="WARNING") as logs:
+            result, calls = self._evacuate(
+                ["pve-devel-1", "--online", "--exclude", "vmid", "^106$", "-t", "pve-devel-3"], refresh=refresh
+            )
         assert result.exit_code == 0, result.output
         assert list(calls) == [100, 105]
-        assert self.sources == {100: "pve-devel-1", 105: "pve-devel-2"}
+        assert "Can't read the cluster again, its state read last is used" in "\n".join(logs.output)
 
     def test_source_node_goes_offline_during_a_migration(self):
         srcnode = self.cluster.find_node("pve-devel-1")

@@ -97,7 +97,9 @@ def _evacuate_vms(proxmox, srcnode, target, options, ha_maintenance=False):
         for vm in [vm for vm in vms if _ha_managed(vm)]:
             logging.warning("VM %s (%s) is managed by HA (%s), left to the HA manager", vm.vmid, vm.name, vm.ha_state)
         vms = [vm for vm in vms if not _ha_managed(vm)]
-    migration.migrate_vms(proxmox, vms, targets, options, f"Node {srcnode.node} not fully evacuated")
+    migration.migrate_vms(
+        proxmox, vms, targets, options, f"Node {srcnode.node} not fully evacuated", evacuated=srcnode.node
+    )
 
 
 def _source_node(proxmox, nodename):

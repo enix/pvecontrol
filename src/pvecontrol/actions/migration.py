@@ -9,13 +9,14 @@ import proxmoxer.core
 from pvecontrol.models.node import NodeStatus
 from pvecontrol.models.vm import VmStatus, vm_selected
 from pvecontrol.batch import run_tasks, stop_requested
-from pvecontrol.utils import confirm
+from pvecontrol.utils import NODE_ERRORS, confirm
 
 
-def migrate_vms(proxmox, vms, targets, options, prefix, named=()):
+def migrate_vms(proxmox, vms, targets, options, prefix, named=(), evacuated=None):
     """Select the VMs to migrate among vms, place them on the targets, print the plan, ask for confirmation and
     migrate them, then report the VMs left out, each line starting with prefix. Exit 1 when a VM is left out or a
-    migration failed. options holds the values of the migration and VM selection options"""
+    migration failed. options holds the values of the migration and VM selection options. evacuated is the node
+    node evacuate empties: a VM that left it meanwhile is not migrated anymore"""
     selected, left = select_vms(
         proxmox, vms, options.filters, options.excludes, options.no_skip_stopped, options.online, named
     )
@@ -32,7 +33,7 @@ def migrate_vms(proxmox, vms, targets, options, prefix, named=()):
     if not confirm(options.force):
         sys.exit(1)
 
-    failed = migrate_plan(proxmox, plan, left, options)
+    failed = migrate_plan(proxmox, plan, left, options, evacuated)
     if failed:
         logging.error("Migration failed for VM(s): %s", vmids(failed))
     if log_vms_left(prefix, left) or failed:
@@ -222,26 +223,22 @@ def print_plan(plan):
         print(f"Migrating VM {vm.vmid} ({vm.name}) from {vm.node} to {dest.node}")
 
 
-def migrate_plan(proxmox, plan, left, options):
+def migrate_plan(proxmox, plan, left, options, evacuated=None):
     """Migrate the VMs of the plan, options.batch at once, waiting for each one, return the failed ones: one failure
     doesn't stop the others. The VMs of a source node that is not online anymore are left out. A dry run reads the
     lock and runs the Proxmox precheck"""
     failed = []
     offline = set()
-    # The confirmation may have waited long: a VM may have moved, a node gone offline, as storage evacuate does
-    proxmox.refresh()
+    # The confirmation may have waited long: a VM may have moved, a node gone offline
+    try:
+        proxmox.refresh()
+    except NODE_ERRORS as e:
+        logging.warning("Can't read the cluster again, its state read last is used: %s", e)
 
     def start(item):
         planned, dest = item
-        vm = _current_vm(proxmox, planned, dest, left)
+        vm = _current_vm(proxmox, planned, dest, left, evacuated, offline)
         if vm is None:
-            return None
-        # Every API call proxied to a node that is not online fails or hangs until the timeout
-        if not proxmox.is_node_online(vm.node):
-            if vm.node not in offline:
-                logging.error("Node %s is not online anymore, its VMs left are not migrated", vm.node)
-                offline.add(vm.node)
-            left["offline"].append(vm)
             return None
         # The cluster status read again may tell a storage went unavailable on the target since the plan was made
         missing = _missing_storages(proxmox, dest.node, _vm_storages(proxmox, vm, warn=False))
@@ -287,21 +284,29 @@ def migrate_plan(proxmox, plan, left, options):
         start,
         end,
         follow=options.follow,
-        describe=lambda item: f"VM {item[0].vmid} ({item[0].node} -> {item[1].node})",
+        # The VM may have moved since the plan was made
+        describe=lambda item: f"VM {item[0].vmid} ({(proxmox.get_vm(item[0].vmid) or item[0]).node} -> {item[1].node})",
     )
     return failed
 
 
-def _current_vm(proxmox, planned, dest, left):
-    """The VM of the plan as the cluster read after the previous migration tells it, None when there is nothing to
-    migrate: the HA manager, or someone else, may have moved it meanwhile, or deleted it"""
+def _current_vm(proxmox, planned, dest, left, evacuated, offline):
+    """The VM of the plan as the cluster read after the previous migration tells it, None when it is not migrated:
+    the HA manager, or someone else, may have moved it meanwhile, or deleted it. A VM that left the node evacuated,
+    node evacuate only, needs no migration anymore. offline holds the nodes reported as not online already"""
     vm = proxmox.get_vm(planned.vmid)
     if vm is None:
-        logging.warning("VM %s (%s) is not in the cluster anymore, skipping", planned.vmid, planned.name)
-        left["gone"].append(planned)
+        if evacuated:
+            logging.info("VM %s (%s) is not in the cluster anymore, skipping", planned.vmid, planned.name)
+        else:
+            logging.warning("VM %s (%s) is not in the cluster anymore, skipping", planned.vmid, planned.name)
+            left["gone"].append(planned)
         return None
     if vm.node == dest.node:
         logging.info("VM %s (%s) is already on node %s, skipping", vm.vmid, vm.name, vm.node)
+        return None
+    if evacuated and vm.node != evacuated:
+        logging.info("VM %s (%s) left node %s meanwhile, it is on %s, skipping", vm.vmid, vm.name, evacuated, vm.node)
         return None
     if vm.node != planned.node:
         logging.warning(
@@ -312,6 +317,13 @@ def _current_vm(proxmox, planned, dest, left):
             vm.node,
             vm.node,
         )
+    # Every API call proxied to a node that is not online fails or hangs until the timeout
+    if not proxmox.is_node_online(vm.node):
+        if vm.node not in offline:
+            logging.error("Node %s is not online anymore, its VMs left are not migrated", vm.node)
+            offline.add(vm.node)
+        left["offline"].append(vm)
+        return None
     return vm
 
 

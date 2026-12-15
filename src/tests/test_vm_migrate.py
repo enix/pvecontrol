@@ -679,4 +679,5 @@ class VmMigrateMovedTestcase(VmMigrateBaseTestcase):
 
         result, calls = self._migrate(["101", "-t", "pve-devel-3", "--online"], refresh=refresh)
         assert result.exit_code == 0, self.log
+        assert list(calls) == [101]
         assert self.sources == {101: "pve-devel-2"}
