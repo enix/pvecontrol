@@ -213,10 +213,11 @@ class PVEVm(PVEVmData):
             options["overrule-shutdown"] = 1
         return self._api.nodes(self.node).qemu(self.vmid).status.stop.post(**options)
 
-    def migrate(self, target, online=False, dry_run=False):
+    def migrate(self, target, online=False, dry_run=False, cancelled=None):
         """Migrate the VM to the target node, return the UPID of the migration task.
 
         The migration precheck runs even in dry run, which then stops before starting the migration and returns None.
+        So does a migration that cancelled(), called once the precheck answered, tells to stop.
         """
         options = {}
         options["node"] = self.node
@@ -227,7 +228,7 @@ class PVEVm(PVEVmData):
         if len(check["local_disks"]) > 0:
             options["with-local-disks"] = int(True)
 
-        if dry_run:
+        if dry_run or (cancelled and cancelled()):
             return None
         upid = self._api.nodes(self.node).qemu(self.vmid).migrate.post(**options)
         return upid

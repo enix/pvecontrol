@@ -115,6 +115,33 @@ class RunTasksTestcase(unittest.TestCase):
             # No task started after the interruption
             assert len(watches.displays) == size
 
+    def test_interrupted_during_a_poll(self):
+        # A poll waiting for a slow node: the next tasks are not polled, the command exits
+        polled = []
+
+        class Watch:
+            def __init__(self, _proxmox, upid, _display):
+                self.upid, self.done, self.dots, self.task = upid, False, False, None
+
+            def poll(self):
+                polled.append(self.upid)
+                interrupt()
+                return False
+
+            def running_upid(self):
+                return self.upid
+
+        with (
+            patch("pvecontrol.batch.TaskWatch", Watch),
+            patch("pvecontrol.batch.time.sleep"),
+            self.assertLogs(level="ERROR") as logs,
+            self.assertRaises(SystemExit) as exit_info,
+        ):
+            run_tasks(self.proxmox, ["a", "b"], 2, task_upid, MagicMock())
+        assert exit_info.exception.code == 130
+        assert polled == [task_upid("a")]
+        assert f"{task_upid('a')}, {task_upid('b')}" in "\n".join(logs.output)
+
     def test_interrupted_while_starting(self):
         # The API call that starts the task is not cut: its UPID comes back and is listed, no other task starts
         started = []

@@ -275,9 +275,11 @@ class _Runner:
             if not self.running:
                 continue
             time.sleep(POLL_INTERVAL)
+            # A poll may wait for a node that answers slowly: a Ctrl-C doesn't wait for the polls of the others
+            self._check_interrupted()
             for _, watch in self.running:
                 watch.poll()
-            self._check_interrupted()
+                self._check_interrupted()
             for item, watch in [(item, watch) for item, watch in self.running if watch.done]:
                 self.running.remove((item, watch))
                 self._refresh()
