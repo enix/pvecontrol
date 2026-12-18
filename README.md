@@ -296,9 +296,9 @@ Commands:
   vm list                 List VMs in the cluster
   vm migrate              Migrate VMs to one or multiple target nodes
   vm restore              Restore a VM from a backup archive
-  vm shutdown             Cleanly shutdown a VM
-  vm start                Start a VM
-  vm stop                 Stop a VM
+  vm shutdown             Cleanly shutdown VMs
+  vm start                Start VMs
+  vm stop                 Stop VMs
   vm unlock               Remove the lock set on a VM
 
   Made with love by Enix.io
@@ -389,11 +389,26 @@ $ pvecontrol vm migrate --filter tags k8s --filter node pve-node-1 --online --fo
 
 ### vm start, vm shutdown, vm stop
 
-`vm start`, `vm shutdown` (clean ACPI shutdown, `--timeout SECONDS` to bound it) and `vm stop` (hard stop, `--overrule-shutdown` to override a shutdown in progress) change the power state of a VM. They ask for confirmation, unless `--force` is given; declining it exits with code 1. `--dry-run` only shows what would be done. Nothing is done if the VM is already in the requested state.
+`vm start`, `vm shutdown` (clean ACPI shutdown, `--timeout SECONDS` to bound it) and `vm stop` (hard stop, `--overrule-shutdown` to override a shutdown in progress) change the power state of one or several VMs.
 
 ```shell
-$ pvecontrol vm shutdown 100 --timeout 120 --wait
-Shutting down VM 100 (vm-100)
+$ pvecontrol vm start 100
+$ pvecontrol vm shutdown 100-110 --exclude tags keep --timeout 120 --batch 2
+$ pvecontrol vm stop --filter tags test --force
+```
+
+- **Which VMs**: as in [vm migrate](#vm-migrate): VMIDs, inclusive ranges of VMIDs `FIRST-LAST` and `--filter COLUMN REGEXP`, which all combine, at least one of them; `--exclude COLUMN REGEXP` leaves out the VMs that match. `pvecontrol vm list` with the same filters shows the VMs considered.
+- **Already in the requested state**: nothing to do, not an error. A VM given by its VMID gets a warning (`VM 100 (vm-100) is already running`). `vm start` takes the stopped VMs, the hibernated ones included (it resumes them), and doesn't resume a paused VM. `vm shutdown` leaves out the paused VMs, which Proxmox can't shut down: use `vm stop`.
+- **Left out**, reported at the end, exit code 1: a VM on a node that is not online (each VM is read again right before its task, on the node it is on then), a VM deleted meanwhile, a locked VM (the lock is read again right before each task), a paused VM for `vm shutdown`, and a VM in the HA `error` state, which the HA manager refuses any request for until it is set to `disabled` (`ha resource-set`).
+- **Confirmation**: the planned actions are displayed, then a single confirmation is asked, unless `--force`; declining it exits with code 1. `--dry-run` only displays them.
+- **Each task is waited for**, up to `--batch N` (1 by default) at once, with `--follow` to print its log (with `--batch 1` only), as in [node evacuate](#node-evacuate). `--wait` is accepted but deprecated: waiting is the default.
+- **VMs managed by HA**: Proxmox hands the request to the HA manager, which starts or stops the VM in a task of its own a few seconds later, and tries again, or relocates the VM to another node, when a start fails. The command follows each of these tasks, then waits for the HA state of the VM to be `started` (or `stopped`); the `error` state makes the VM fail, and so does a request the HA manager doesn't take within 120 s (once taken, its task may wait for the tasks running on the node). `--overrule-shutdown` doesn't apply to them (Proxmox refuses it), they are stopped without it, with a warning. A VM whose HA state is `ignored` is handled as a VM without HA. Starting a VM whose HA state is `disabled` sets it to `started`, as in the web UI.
+- **Exit code**: 1 when a VM is left out or its task failed, 0 otherwise, including when there was nothing to do.
+
+```shell
+$ pvecontrol vm shutdown 100 101 --timeout 120
+Shutting down VM 100 (vm-100) on pve-node-1
+Shutting down VM 101 (vm-101) on pve-node-2
 Confirm [y/N]: y
 ```
 
@@ -596,7 +611,7 @@ How it works:
 
 ### Tasks
 
-`task list` lists the tasks of the cluster, `task get UPID` shows a task, its status and its log. With `--wait` (`-w`), `task get` waits for the end of a running task; with `--follow` (`-f`), it prints its log while it runs. The same options are available on the commands that start a task (`vm start`, `vm shutdown`, `vm stop`, `vm restore`). `vm migrate`, `node evacuate` and `storage evacuate` always wait for each task, and take `--follow` and `--batch` (see [node evacuate](#node-evacuate)).
+`task list` lists the tasks of the cluster, `task get UPID` shows a task, its status and its log. With `--wait` (`-w`), `task get` waits for the end of a running task; with `--follow` (`-f`), it prints its log while it runs. The same options are available on `vm restore`. `vm migrate`, `node evacuate`, `storage evacuate`, `vm start`, `vm shutdown` and `vm stop` always wait for each task, and take `--follow` and `--batch` (see [node evacuate](#node-evacuate)).
 
 Migrating a VM managed by HA starts a `hamigrate` task, which only asks the HA manager to migrate the VM and ends right away; the HA manager runs the actual migration in a task of its own a few seconds later. `pvecontrol` finds that migration task and waits for it (or follows it) as well, then waits for the HA manager to record the end of the migration.
 

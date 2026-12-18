@@ -333,9 +333,10 @@ def vmids(vms):
     return ", ".join(str(vm.vmid) for vm in vms)
 
 
-def log_vms_left(prefix, left):
-    """Log the VMs left out, by reason, each line starting with prefix, return True if there are any"""
+def log_vms_left(prefix, left, reasons=None):
+    """Log the VMs left out, by reason (reasons, LEFT_REASONS by default), each line starting with prefix, return True
+    if there are any"""
     for reason, vms in left.items():
         if vms:
-            logging.error("%s, %s: %s", prefix, LEFT_REASONS[reason], vmids(vms))
+            logging.error("%s, %s: %s", prefix, (reasons or LEFT_REASONS)[reason], vmids(vms))
     return any(left.values())

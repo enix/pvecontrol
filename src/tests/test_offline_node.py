@@ -234,7 +234,7 @@ class OfflineNodeTestcase(PVEControlTestcase):
             ["vm", "unlock", "300", "--force"],
         ]:
             with patch("pvecontrol.actions.vm.PVECluster.create_from_config", return_value=self.cluster):
-                with self.assertLogs(level="ERROR") as logs:
+                with self.assertLogs(level="WARNING") as logs:
                     result = CliRunner().invoke(pvecontrol, ["-c", "name", *args])
             assert result.exit_code == 1, args
             assert f"is on node {OFFLINE_NODE}, which is not online" in "\n".join(logs.output), args
@@ -267,7 +267,7 @@ class OfflineNodeTestcase(PVEControlTestcase):
             ),
         ]:
             with patch("pvecontrol.actions.vm.PVECluster.create_from_config", return_value=self.cluster):
-                with self.assertLogs(level="ERROR") as logs:
+                with self.assertLogs(level="WARNING") as logs:
                     result = CliRunner().invoke(pvecontrol, ["-c", "name", *args])
             assert result.exit_code == 1, args
             assert error in "\n".join(logs.output), args
